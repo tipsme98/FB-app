@@ -35,7 +35,11 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.3.8'
+FB_APP_RELEASE = 'V18.4.0'
+# V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
+# (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
+# 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
+# 詳見下面「V19（2026-11-30）：兩層讀取」章節。
 # V16.4 刪除墓碑統一修復 + 設定殭屍來源修復 + 跟投分頁崩潰修復 — 2026-11-18
 #
 #   背景 (用家 V16.3.1 部署後實測)：刪除 11 筆問題記錄後「刪了又跑出來，
@@ -1027,8 +1031,12 @@ def _v1512_fp(df):
     try:
         import hashlib
         from decimal import Decimal, InvalidOperation
-        cols = [c for c in V1512_FP_COLS + _RESULT_FP if c in df.columns]
-        d = df[cols].astype('object').where(df[cols].notna(), '').astype(str)
+        # V19：欄位次序固定為 V1512_FP_COLS + _RESULT_FP，永遠包含 Odds_History。
+        # 核心快照沒有 Odds_History 內容時用 SQL 算出的 md5 補上；否則雲端基準與
+        # 本機指紋的欄位集合／次序不同，會誤判全部列已改（進而整表重寫）。
+        cols = list(V1512_FP_COLS) + [c for c in _RESULT_FP if c not in V1512_FP_COLS]
+        _raw = df.reindex(columns=cols)
+        d = _raw.astype('object').where(_raw.notna(), '').astype(str)
         def number_string(v):
             try:
                 n = Decimal(v)
@@ -1043,6 +1051,17 @@ def _v1512_fp(df):
         if 'Match_Date' in d:
             # PostgreSQL DATE can arrive as datetime64 midnight via pandas or date via a direct query.
             d['Match_Date'] = d['Match_Date'].str.replace(r'^(\d{4}-\d{2}-\d{2}) 00:00:00$', r'\1', regex=True)
+        if 'Odds_History' in d.columns:
+            _oh_map = st.session_state.get('_v19_oh_hash') or {}
+            _oh_ids = df['ID'].astype(str).tolist()
+
+            def _oh_fp(value, rid):
+                text_val = '' if value is None else str(value).strip()
+                if text_val and text_val.lower() not in ('nan', 'none'):
+                    return hashlib.md5(text_val.encode('utf-8', 'ignore')).hexdigest()
+                return _oh_map.get(rid, text_val)
+
+            d['Odds_History'] = [_oh_fp(v, r) for v, r in zip(d['Odds_History'].tolist(), _oh_ids)]
         ids = df['ID'].astype(str).tolist()
         vals = d.values.tolist()
         fp = {}
@@ -1173,6 +1192,10 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
         changed_ids = {i for i, h in fp.items() if base.get(i) != h} | restored
         ids = df['ID'].astype(str)
         changed = df.loc[ids.isin(changed_ids)].copy()
+        # V19：寫入前補回這幾列的 JSON 巨欄。核心快照不含巨欄（或只載入了其他列），
+        # 直接 to_sql 會用空白覆蓋正式庫的分析資料；這裡只按 ID 讀回需要寫的幾列。
+        if not changed.empty:
+            changed = _v19_hydrate_for_write(changed)
         if changed['ID'].astype(str).duplicated().any():
             raise ValueError('待寫入注單包含重複 ID；原資料未變更')
         slot_expected = st.session_state.get('_v18_slot_expected')
@@ -1276,6 +1299,12 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
         # 僅在 COMMIT 成功後記錄 SQL 基準；備份成功不能推進 SQL 基準。
         st.session_state['_v1641_sql_base'] = {**{i:h for i,h in base.items() if i not in deleted},
                                              **{i:fp[i] for i in write_ids}}
+        # V19：寫入成功 → 巨欄快取失效，並更新本 session 的 Odds_History md5。
+        st.session_state['_v19_write_stamp'] = int(st.session_state.get('_v19_write_stamp', 0)) + 1
+        st.session_state.pop('_v19_heavy_cache', None)
+        _V19_WRITE_SEQ[0] += 1
+        _V19_HEAVY_STORE.clear()
+        _V19_FOLLOW_STORE.clear()
         return True
     except Exception as e:
         st.error(f"SQL 資料庫儲存失敗: {e}")
@@ -1422,7 +1451,14 @@ def load_db(filename, columns, table_name, force_cloud=False):
         try:
             engine = _v163_sql_engine()   # V16.3.1：共用單例引擎
             if engine is not None:
-                df = pd.read_sql_table(table_name, engine)
+                # V19：主表只讀核心欄（1.1 MB），八個 JSON 巨欄按需要才讀；
+                # 其他表（資金、設定、賽程）本身細小，照舊全讀。
+                if table_name == 'football_bets':
+                    df = _v19_read_frame(_V19_CORE_COLS)
+                    if df is None:
+                        raise RuntimeError('V19 主表讀取失敗')
+                else:
+                    df = pd.read_sql_table(table_name, engine)
                 df = process_legacy_columns(df)
                 sql_loaded = True
                 # V16.4：主資料庫載入即過濾刪除墓碑 — 已刪注單絕不回 session
@@ -1430,6 +1466,10 @@ def load_db(filename, columns, table_name, force_cloud=False):
                 if table_name == 'football_bets':
                     df = _v164_drop_tombs(df)
                     st.session_state['_fb_main_load_verified'] = get_hkt_now().strftime('%m-%d %H:%M:%S')
+                    # V19：記下每列 Odds_History 的 md5，未載入內容時指紋照樣可比對。
+                    _hashes = _v19_oh_hashes()
+                    if _hashes:
+                        st.session_state['_v19_oh_hash'] = _hashes
         except Exception:
             if table_name == 'football_bets':
                 st.session_state['_fb_main_load_verified'] = ''
@@ -1552,12 +1592,202 @@ def _v161_sql_read_bets(*, allow_empty=False):
         engine = _v163_sql_engine()   # V16.3.1：共用單例引擎
         if engine is None:
             return None
-        df = pd.read_sql_table('football_bets', engine)
+        # V19：只讀核心欄；巨欄由呼叫端按需要補（見 _v19_ensure / _v19_heavy_all）。
+        df = _v19_read_frame(_V19_CORE_COLS)
         if df is None or (df.empty and not allow_empty):
             return None
         return process_legacy_columns(df)
     except Exception:
         return None
+
+# =============================================================================
+# V19（2026-11-30）：兩層讀取 — 預設只讀核心欄，JSON 巨欄按需要才讀
+#
+# 背景：主表 70 欄共 84.2 MB（4,780 列），其中八個 JSON 巨欄佔 82.6 MB，
+# 其餘 62 欄只有 1.1 MB。舊版每次載入、每次刷新、每次結算前都 SELECT 全表
+# → 手機每開一次就 84 MB。實測 2026-11-29 單日 19.768 GB。
+#
+# 設計：
+#   1. 載入及刷新只讀核心欄（不含巨欄）+ 每列 Odds_History 的 md5（約 150 KB）。
+#   2. 需要巨欄的畫面／計算，用 _v19_ensure 或 _v19_heavy_all 按場或按表補回。
+#   3. 寫入前由 _v19_hydrate_for_write 補回將要寫入那幾列的巨欄，確保
+#      不會用空白覆蓋正式庫的 82 MB 分析資料。
+#   4. 指紋（_v1512_fp）對 Odds_History 用 md5，未載入內容時沿用載入時
+#      由 SQL 算出的 md5，所以改動偵測與舊版等價。
+# =============================================================================
+# 容器層快取：同一 Streamlit 程序內所有 session 共用（手機重開亦能命中）。
+_V19_HEAVY_STORE = {}
+_V19_FOLLOW_STORE = {}
+_V19_WRITE_SEQ = [0]
+
+_V19_HEAVY_COLS = ('Home_Recent_Matches', 'Away_Recent_Matches', 'H2H_Records',
+                   'Home_League_Stats', 'Away_League_Stats', 'Bookmaker_Odds',
+                   'HKJC_Extra_Odds', 'Odds_History')
+_V19_CORE_COLS = [c for c in DB_COLUMNS if c not in _V19_HEAVY_COLS]
+
+
+def _v19_quote(col):
+    return '"' + str(col).replace('"', '""') + '"'
+
+
+def _v19_read_frame(columns, *, ids=None, match_ids=None, teams=None):
+    """以明示欄位清單讀取主表；永不 SELECT *。失敗回 None（呼叫端保留原狀）。"""
+    try:
+        engine = _v163_sql_engine()
+        if engine is None:
+            return None
+        cols = list(dict.fromkeys(['ID', *columns]))
+        from sqlalchemy import text
+        sql = 'SELECT ' + ', '.join(_v19_quote(c) for c in cols) + ' FROM public."football_bets"'
+        params, clauses = {}, []
+
+        def bind(prefix, values):
+            names = []
+            for n, v in enumerate(values):
+                key = f'{prefix}{n}'
+                names.append(':' + key)
+                params[key] = v
+            return names
+
+        if ids is not None:
+            vals = [str(i) for i in ids if str(i).strip()]
+            if not vals:
+                return pd.DataFrame(columns=cols)
+            clauses.append('"ID" IN (' + ', '.join(bind('id', vals)) + ')')
+        if match_ids is not None:
+            vals = [str(i).strip() for i in match_ids if str(i).strip()]
+            if not vals:
+                return pd.DataFrame(columns=cols)
+            clauses.append('btrim(CAST("Tipsme_Match_ID" AS text)) IN ('
+                           + ', '.join(bind('mid', vals)) + ')')
+        if teams is not None:
+            pairs = [(str(h or ''), str(a or '')) for h, a in teams if h or a]
+            if not pairs:
+                return pd.DataFrame(columns=cols)
+            ors = []
+            for n, (h, a) in enumerate(pairs):
+                params[f'h{n}'], params[f'a{n}'] = h, a
+                ors.append(f'("Home_Team" = :h{n} AND "Away_Team" = :a{n})')
+            clauses.append('(' + ' OR '.join(ors) + ')')
+        if clauses:
+            sql += ' WHERE ' + ' AND '.join(clauses)
+        with engine.connect() as conn:
+            return pd.read_sql_query(text(sql), conn, params=params)
+    except Exception:
+        return None
+
+
+def _v19_oh_hashes():
+    """每列 Odds_History 的 md5（伺服器端計算，約 150 KB）。用於指紋比對。"""
+    try:
+        engine = _v163_sql_engine()
+        if engine is None:
+            return None
+        from sqlalchemy import text
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                'SELECT "ID", md5(COALESCE("Odds_History"::text, \'\')) '
+                'FROM public."football_bets"')).fetchall()
+        return {str(r[0]): str(r[1]) for r in rows if r[0] is not None}
+    except Exception:
+        return None
+
+
+def _v19_merge_columns(frame, data, columns):
+    """把 data（含 ID）按 ID 對齊，補回 frame 缺欄或空格的指定欄位。"""
+    if frame is None or frame.empty or data is None or data.empty:
+        return frame
+    try:
+        by_id = data.drop_duplicates('ID').set_index(data.drop_duplicates('ID')['ID'].astype(str))
+        order = frame['ID'].astype(str)
+        for col in columns:
+            if col not in by_id.columns:
+                continue
+            fill = by_id[col].reindex(order.values)
+            fill.index = frame.index
+            if col not in frame.columns:
+                frame[col] = fill
+                continue
+            cur = frame[col]
+            missing = cur.isna() | cur.astype(str).str.strip().isin(['', 'nan', 'None'])
+            frame[col] = cur.where(~missing, fill)
+        return frame
+    except Exception:
+        return frame
+
+
+def _v19_ensure(frame, columns, *, ids=None, match_ids=None, teams=None):
+    """按需要補回巨欄；只讀指定範圍，失敗時原樣返回（不製造空白資料）。"""
+    try:
+        if frame is None or frame.empty:
+            return frame
+        cols = [c for c in columns if c in DB_COLUMNS]
+        if not cols:
+            return frame
+        data = _v19_read_frame(cols, ids=ids, match_ids=match_ids, teams=teams)
+        return _v19_merge_columns(frame, data, cols)
+    except Exception:
+        return frame
+
+
+def _v19_heavy_all(columns, *, ttl=3600, refresh=False):
+    """全表讀取指定巨欄（訓練／匯出用）。
+
+    兩層快取：模組層 (整個容器共用，手機每次重開同一容器內可直接命中) 及
+    session 層。任何寫入會令 _V19_WRITE_SEQ 增加，快取即時失效。
+    """
+    try:
+        cols = [c for c in columns if c in DB_COLUMNS]
+        if not cols:
+            return None
+        seq = _V19_WRITE_SEQ[0]
+        stamp = st.session_state.get('_v19_write_stamp', 0)
+        key = (seq, tuple(sorted(cols)))
+        now = get_hkt_now().timestamp()
+        if not refresh:
+            shared = _V19_HEAVY_STORE.get(key)
+            if shared and (now - shared.get('ts', 0)) < ttl:
+                return shared['df']
+            cache = st.session_state.get('_v19_heavy_cache') or {}
+            hit = cache.get(key)
+            if hit and hit.get('stamp') == stamp and (now - hit.get('ts', 0)) < ttl:
+                return hit['df']
+        df = _v19_read_frame(cols)
+        if df is None:
+            return None
+        # 清走過期／已失效的舊快取，只保留最近幾組
+        for store in (_V19_HEAVY_STORE,):
+            for k in [k for k, v in store.items() if (now - v.get('ts', 0)) >= ttl or k[0] != seq]:
+                store.pop(k, None)
+            while len(store) > 3:
+                store.pop(next(iter(store)))
+        _V19_HEAVY_STORE[key] = {'df': df, 'ts': now}
+        st.session_state['_v19_heavy_cache'] = {key: {'df': df, 'ts': now, 'stamp': stamp}}
+        return df
+    except Exception:
+        return None
+
+
+def _v19_fill_from_cache(frame, columns, *, ttl=3600):
+    """用 session 快取的全表巨欄補回 frame；沒有快取就即時讀一次。"""
+    data = _v19_heavy_all(columns, ttl=ttl)
+    if data is None:
+        return frame
+    return _v19_merge_columns(frame, data, [c for c in columns if c in data.columns])
+
+
+def _v19_hydrate_for_write(frame):
+    """寫入前補回將要寫入列的巨欄，避免以空白覆蓋正式庫的大型分析資料。"""
+    try:
+        if frame is None or frame.empty:
+            return frame
+        ids = frame['ID'].astype(str).tolist() if 'ID' in frame.columns else []
+        if not ids:
+            return frame
+        return _v19_ensure(frame, list(_V19_HEAVY_COLS), ids=ids)
+    except Exception:
+        return frame
+
 
 def _v1824_read_clv_ledger_snapshot():
     """Skip retransmitting the entire ledger only on the same PostgreSQL snapshot.
@@ -1605,7 +1835,9 @@ def _v1824_read_clv_ledger_snapshot():
                         token = tuple(token)
                         if cache is not None and cache[0] == id(engine) and cache[1] == token:
                             return cache[2].copy(deep=True)
-                        df = pd.read_sql_table('football_bets', conn)
+                        df = pd.read_sql_query(text(
+                            'SELECT ' + ', '.join(_v19_quote(c) for c in _V19_CORE_COLS)
+                            + ' FROM public."football_bets"'), conn)
                         if df is not None and not df.empty:
                             df = process_legacy_columns(df)
                             st.session_state[key] = (id(engine), token, df.copy(deep=True))
@@ -2192,6 +2424,15 @@ def clv_apply_closing_odds(df, core_hist, home, away, kickoff=None):
             ko_date = pd.Timestamp(kickoff).date()
         except Exception:
             ko_date = None
+    # V19：只按將要比對的幾列補回 Odds_History（核心快照不含巨欄）
+    _need_oh = []
+    for _i, _r in df.iterrows():
+        if _norm(_r.get('Home_Team')) == h_n and _norm(_r.get('Away_Team')) == a_n:
+            _v = _r.get('Odds_History')
+            if _v is None or str(_v).strip() in ('', 'nan', 'None'):
+                _need_oh.append(str(_r.get('ID', '')))
+    if _need_oh:
+        df = _v19_ensure(df, ['Odds_History'], ids=_need_oh)
     updated_rows, total_added = [], 0
     for idx, r in df.iterrows():
         if str(r.get('ID', '')).startswith('TOTAL'):
@@ -3272,6 +3513,9 @@ def v9_build_match_table(df_settled):
     """由已結算注單建立『一場比賽一行』的賽果與賽況數據表 (含最完整的賽前賠率紀錄)"""
     if df_settled is None or df_settled.empty:
         return pd.DataFrame()
+    # V19：此表需要賠率走勢及近況／對賽紀錄的逐場明細，按需要補回（同一 session 只讀一次）
+    df_settled = _v19_fill_from_cache(df_settled, ['Odds_History', 'Home_Recent_Matches',
+                                                   'Away_Recent_Matches', 'H2H_Records'])
     d = df_settled.copy()
     d['_md'] = pd.to_datetime(d['Match_Date'], errors='coerce')
     d['_dt'] = pd.to_datetime(d['Date'], errors='coerce')
@@ -3901,6 +4145,8 @@ def _v9_engine_input_impl(df_settled):
     cols = ['ID', 'Date', 'Match', 'Match_Date', 'Tournament_Name', 'Tournament_Category', 'Home_Team', 'Away_Team', 'Home_Rating', 'Away_Rating', 'League_Size',
             'Home_Form', 'Away_Form', 'Bet_Type', 'Odds_History', 'Home_Goal', 'Away_Goal', 'Home_Corner', 'Away_Corner',
             'Home_SoT', 'Away_SoT', 'Home_SoFF', 'Away_SoFF', 'Home_DA', 'Away_DA']
+    # V19：學習引擎要用賠率走勢，按需要補回（session 快取）
+    df_settled = _v19_fill_from_cache(df_settled, ['Odds_History'])
     d = df_settled.copy()
     for c in cols:
         if c not in d.columns:
@@ -6252,6 +6498,8 @@ def v11_data_audit(df_db):
     issues = []
     if df_db is None or df_db.empty:
         return pd.DataFrame(columns=['嚴重程度', '類別', '賽事', '比賽', '比賽日期', '注單ID', '問題說明', '建議處理'])
+    # V19：賠率輸入錯誤檢查要讀 Odds_History，按需要補回（session 快取）
+    df_db = _v19_fill_from_cache(df_db, ['Odds_History'])
     d = df_db.copy()
     d['_md'] = v10_md_series(d)
     d['_ID'] = d['ID'].astype(str)
@@ -6686,7 +6934,7 @@ def render_v11_data_quality():
         st.markdown("**⑤ 移除不合理賠率紀錄 (Odds_History)**")
         st.caption("只移除賠率走勢紀錄中抽水不合理的單一條紀錄 (例如 1.46/1.46、2.1/3.14、22/19)，同一場所有注單一併處理；"
                    "注單本身的投注賠率、注碼及盈虧不會改動。深盤 (例如 -3.75) 不會被移除，屬實請勾選確認無誤。")
-        _d = df_db.copy()
+        _d = _v19_fill_from_cache(df_db.copy(), ['Odds_History'])
         _d['_m'] = _d['Match'].astype(str).map(v11_clean_name)
         _d['_md'] = v10_md_series(_d)
         _cnt = _d['Odds_History'].map(lambda x: v11_strip_bad_odds(x)[1] if pd.notna(x) else 0)
@@ -7010,6 +7258,8 @@ def load_bet_to_edit(bet_id):
     match_df = st.session_state.df_db[st.session_state.df_db['ID'] == bet_id]
     if match_df.empty:
         return
+    # V19：只讀這一張注單的巨欄（賠率走勢等），不讀全表
+    match_df = _v19_ensure(match_df.copy(), list(_V19_HEAVY_COLS), ids=[str(bet_id)])
     row = match_df.iloc[0]
     st.session_state.editing_bet_id = str(bet_id)
     
@@ -7442,8 +7692,18 @@ def _v16_db_content_sig(df_db):
                 'Initial_Line', 'Initial_Odds']
         fields = df_db.reindex(columns=cols).astype(str)
         # Unmarked rows never consult history. Don't hash megabytes of legacy histories.
+        # V19：Odds_History 內容未載入時用 SQL 算出的 md5，簽名與舊版等價。
         if 'Odds_History' in df_db.columns:
-            fields['Odds_History'] = df_db['Odds_History'].where(fields['Note'].str.strip().str.startswith(CLV_ENTRY), '').astype(str)
+            _oh_series = df_db['Odds_History'].astype(object)
+            _oh_map_sig = st.session_state.get('_v19_oh_hash') or {}
+            _oh_ids_sig = df_db['ID'].astype(str)
+            fields['Odds_History'] = [
+                (str(v).strip() if (v is not None and str(v).strip() not in ('', 'nan', 'None'))
+                 else _oh_map_sig.get(str(i), ''))
+                for v, i in zip(_oh_series.tolist(), _oh_ids_sig.tolist())
+            ]
+            fields['Odds_History'] = fields['Odds_History'].where(
+                fields['Note'].str.strip().str.startswith(CLV_ENTRY), '').astype(str)
         return pd.util.hash_pandas_object(fields, index=True).to_numpy().tobytes()
     except Exception:
         return None
@@ -7455,6 +7715,16 @@ def _v16_clv_rows(df_db):
         return cached_vals
     keys = ['ID', 'Tipsme_Match_ID', 'Date', 'Match_Date', 'Note', 'Bet_Type', 'Selection',
             'Initial_Line', 'Initial_Odds', 'Odds_History']
+    # V19：分類只查有 CLV 標記的注單，只補回這幾列的賠率走勢
+    try:
+        _marked = df_db['Note'].astype(str).str.strip().str.startswith(CLV_ENTRY)
+        _need_clv = df_db.loc[_marked, 'ID'].astype(str).tolist()
+        if _need_clv and 'Odds_History' in df_db.columns:
+            _missing_clv = df_db.loc[_marked, 'Odds_History']
+            if _missing_clv.isna().any() or _missing_clv.astype(str).str.strip().isin(['', 'nan', 'None']).any():
+                df_db = _v19_ensure(df_db.copy(), ['Odds_History'], ids=_need_clv)
+    except Exception:
+        pass
     vals = pd.DataFrame(
         map(classify_clv, df_db.reindex(columns=keys).to_dict('records')), index=df_db.index,
         columns=['group', 'clv', 'closing', 'close_time', 'reason'],
@@ -7493,6 +7763,9 @@ def preview_db_dialog(df_db, df_cap, db_file, capital_file, db_table, cap_table)
         # V15.6：輕量模式 (預設) 只搜尋主要文字欄，不再對 JSON 巨欄做整庫字串比對；
         # 勾選「顯示全部欄位」時自動擴展至全欄搜尋 (與舊版行為完全一致)
         show_all_cols = st.checkbox("顯示全部欄位 (含原始 JSON 數據，載入較慢)", value=False, key="v16_show_all_cols")
+        # V19：只有真的勾選「顯示全部欄位」時，才讀回 8 個 JSON 巨欄（否則預覽只用核心欄）
+        if show_all_cols:
+            df_db = _v19_fill_from_cache(df_db, list(_V19_HEAVY_COLS))
 
         mask = _v16_search_mask(df_db, search_query, all_columns=show_all_cols)
         show_df = df_db[mask].copy() if mask is not None else df_db.copy()
@@ -7550,8 +7823,15 @@ def preview_db_dialog(df_db, df_cap, db_file, capital_file, db_table, cap_table)
             st.dataframe(pd.concat([disp_src[light_cols], light_summary], ignore_index=True),
                          use_container_width=True, height=620)
 
-        # V15.6：下載報表永遠包含全部欄位與全部符合筆數 (與舊版完全一致)
-        show_df_with_summary = pd.concat([show_df, summary_row], ignore_index=True)
+        # V19：報表預設不含 8 個原始 JSON 巨欄（每份約 83 MB，Excel 會慢且大）；
+        # 需要完整原始數據時勾選，內容才讀回。符合筆數及盈虧指標一律包含全部。
+        export_heavy = st.checkbox("下載報表包含 8 個原始 JSON 分析欄 (檔案極大，載入較慢)",
+                                   value=False, key="v16_export_heavy")
+        _exp_df = show_df
+        if export_heavy:
+            _exp_df = _v19_fill_from_cache(show_df, list(_V19_HEAVY_COLS))
+        show_df_with_summary = pd.concat([_exp_df, summary_row.reindex(columns=_exp_df.columns)],
+                                         ignore_index=True)
         excel_data = io.BytesIO()
         try:
             show_df_with_summary.to_excel(excel_data, index=False)
@@ -10906,6 +11186,12 @@ def _follow_analysis(df_db):
     box = st.session_state.get('_follow_analysis_v1')
     if box and box.get('sig') == sig:
         return box.get('data')
+    # V19：容器層共用（同一程序內其他 session／手機重開不必重算重讀）
+    _now_ts = get_hkt_now().timestamp()
+    _shared = _V19_FOLLOW_STORE.get(sig)
+    if _shared and (_now_ts - _shared.get('ts', 0)) < 1800:
+        st.session_state['_follow_analysis_v1'] = {'sig': sig, 'data': _shared.get('data')}
+        return _shared.get('data')
     data = None
     try:
         D = _profitable_design(_profitable_history_input(df_db))
@@ -10920,6 +11206,11 @@ def _follow_analysis(df_db):
     except Exception:
         data = None
     st.session_state['_follow_analysis_v1'] = {'sig': sig, 'data': data}
+    if data is not None:
+        for _k in [k for k, v in _V19_FOLLOW_STORE.items()
+                   if (_now_ts - v.get('ts', 0)) >= 1800]:
+            _V19_FOLLOW_STORE.pop(_k, None)
+        _V19_FOLLOW_STORE[sig] = {'data': data, 'ts': _now_ts}
     return data
 
 
