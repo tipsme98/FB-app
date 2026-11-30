@@ -35,7 +35,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.4.0'
+FB_APP_RELEASE = 'V18.5.0'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1679,6 +1679,52 @@ def _v19_read_frame(columns, *, ids=None, match_ids=None, teams=None):
 
 # md5('')：資料庫本來就空白的 Odds_History（不需補回）
 EMPTY_MD5 = 'd41d8cd98f00b204e9800998ecf8427e'
+
+# ==== V18.5.0：單一分頁執行 (lazy tabs) ====
+# 舊版用 st.tabs：Streamlit 每次 rerun 都會執行全部 7 個分頁的程式碼，
+# 即使只看到其中一個。結果是每次開新 session 都要跑模型訓練、即場預測、
+# 結算統計等全部工作，載入 60–90 秒。以下改為只有「當前分頁」的程式碼
+# 會被執行，其餘分頁完全不跑。
+_V185_TAB_LABELS = [
+    "📝 賽前建檔與投注",
+    "👤 用家跟投",
+    "⏱️ 即場賽事與預測",
+    "⚖ 賽果結算與管理",
+    "🤖 全局模型",
+    "📅 時間維度盈虧記錄分析",
+    "🎲 本金模擬與讓球驗證",
+]
+_V185_TAB_PARAM = 'tab'
+
+
+def v185_active_tab(labels=None, key='_v185_main_tab'):
+    """揀選當前分頁並回傳其標籤；只應執行回傳標籤對應的分頁程式碼。
+
+    ?tab=N (由 1 起，例如 ?tab=2 = 用家跟投) 或 ?tab=<完整標籤> 可指定
+    開啟時的分頁，方便手機書籤直接跳去查注單。程式只讀取網址參數，不會
+    改寫它，避免每次 rerun 都動 URL。
+    """
+    labels = list(labels or _V185_TAB_LABELS)
+    default = labels[0]
+    try:
+        raw = st.query_params.get(_V185_TAB_PARAM)
+    except Exception:
+        raw = None
+    if raw is not None:
+        raw = str(raw).strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(labels):
+            default = labels[int(raw) - 1]
+        elif raw in labels:
+            default = raw
+    if st.session_state.get(key) not in labels:
+        st.session_state[key] = default
+    sel = st.segmented_control("分頁", labels, key=key, label_visibility="collapsed")
+    if sel not in labels:
+        sel = st.session_state.get(key)
+    if sel not in labels:
+        sel = labels[0]
+    return sel
+
 
 
 def _v19_oh_hashes():
@@ -13358,9 +13404,23 @@ def main():
     v1511_render_sched_status()   # V15.11：每日排程背景檢查 (每 5 分鐘)
     v16_render_clv_recorder()     # V16：開賽前 CLV 記錄器背景檢查 (每 5 分鐘)
 
-    t_pre, t_follow, t_inplay, t_settle, t_ai, t_time_pnl, t_clv = st.tabs(["📝 賽前建檔與投注", "👤 用家跟投", "⏱️ 即場賽事與預測", "⚖ 賽果結算與管理", "🤖 全局模型", "📅 時間維度盈虧記錄分析", "🎲 本金模擬與讓球驗證"])
+    # V18.5.0：單一分頁執行。只有當前分頁的程式碼會跑，其餘分頁不執行，
+    # 大幅縮短每次開機時間 (尤其手機重開分頁)。自動批次進行中時，
+    # 「賽前建檔」分頁仍會一併渲染，因為執行器要經該分頁的按鈕分支推進。
+    _v185_tab = v185_active_tab()
+    _v185_auto_running = bool((st.session_state.get('v15_auto') or {}).get('active'))
+    # 修改注單模式：如切換到其他分頁，賽前分頁仍會渲染，避免表單 widget 被清空
+    # 之後誤以空白內容覆蓋原注單。
+    _v185_auto_step = str((st.session_state.get('v15_auto') or {}).get('step') or '')
+    _v185_show_pre = ((_v185_tab == _V185_TAB_LABELS[0]) or _v185_auto_running
+                      or bool(st.session_state.get('editing_bet_id')))
+    # 自動批次進入賽果結算步驟時，結算分頁的按鈕分支必須執行 (與手動同一條路徑)，
+    # 所以一併渲染。其他分頁不需為自動批次渲染。
+    _v185_show_settle = _v185_auto_running and _v185_auto_step in ('SETTLE_READ', 'SETTLE_CONFIRM')
+    if _v185_auto_running and _v185_tab != _V185_TAB_LABELS[0]:
+        st.caption("🤖 自動批次進行中：已一併顯示「賽前建檔與投注」的執行進度。")
 
-    with t_pre:
+    if _v185_show_pre:
         st.subheader("📝 賽事建檔與智能盤口走勢分析")
         _pre_automatic = bool((st.session_state.get('v15_auto') or {}).get('active'))
         if _pre_automatic:
@@ -14397,9 +14457,9 @@ def main():
                         raise
                     _v15_step_crash('BET', _v15e)
     # --- V16.2 用家跟投分頁 ---
-    with t_follow:
+    if _v185_tab == _V185_TAB_LABELS[1]:
         v162_render_follow_tab()
-    with t_inplay:
+    if _v185_tab == _V185_TAB_LABELS[2]:
         st.subheader("⏱ 即場賽事實時更新與智慧火力分析")
         
         if st.session_state.df_db.empty:
@@ -14871,7 +14931,7 @@ def main():
                             st.session_state.show_inplay_analysis = False
                             st.rerun()
 
-    with t_settle:
+    if _v185_tab == _V185_TAB_LABELS[3] or _v185_show_settle:
         st.subheader("⚖️ 賽果結算與派彩管理")
         display_cumulative_metrics(st.session_state.df_db)
 
@@ -15365,19 +15425,18 @@ def main():
                         if _v15_is_control_exc(_v15e) or not (st.session_state.get('v15_auto') or {}).get('active'):
                             raise
                         _v15_step_crash('SETTLE_CONFIRM', _v15e)
-    # 先渲染「時間維度盈虧記錄分析」分頁，再執行「全局模型」的 ML 訓練：
-    # 確保分頁資料與圖表優先送出，ML 首次訓練不會阻塞其他分頁顯示 (解決空白分頁問題)。
-    # (分頁的視覺順序不變，只是渲染順序調整)
-    with t_time_pnl:
+    # V18.5.0：以下各段已改為「只有被選中的分頁才執行」，因此不再需要
+    # 舊版為避免 ML 訓練阻塞其他分頁而調整渲染順序的做法。
+    if _v185_tab == _V185_TAB_LABELS[5]:
         df_settled_tdp = st.session_state.df_db[st.session_state.df_db['Status'] == 'Settled'].copy()
         render_time_dimension_pnl_tab(df_settled_tdp, sys_bankroll, sys_max_stake)
 
-    with t_clv:
+    if _v185_tab == _V185_TAB_LABELS[6]:
         # V18.3.8：CLV 統計分頁已移除（見 2026-11-30 交接記錄）；只保留本金模擬、
         # 賽前快照證據覆蓋與讓球前向驗證。收盤線寫入與 T−30 自動下注不受影響。
         render_bankroll_tab(st.session_state.df_db, db_file, db_table, sys_bankroll)
 
-    with t_ai:
+    if _v185_tab == _V185_TAB_LABELS[4]:
         st.subheader("🤖 全局模型與績效分析")
         _profitable_show(st.session_state.df_db)
         st.divider()
