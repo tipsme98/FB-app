@@ -14,11 +14,10 @@ from uuid import uuid4
 from fb_app_clv_cohorts import (
     ENTRY as CLV_ENTRY, QUOTE as CLV_QUOTE, classify as classify_clv,
     entry_note as clv_entry_note, fixture_id as clv_fixture_id, local as clv_local,
-    quote_tag as clv_quote_tag, report_period as clv_report_period,
+    quote_tag as clv_quote_tag,
     record_handicap_forecast as clv_record_handicap_forecast,
 )
 from fb_app_handicap_audit import handicap_audit
-from fb_app_historical_clv import overlay as overlay_historical_clv, sql_rows as historical_clv_sql_rows
 import fb_app_profitable_rules as pr
 # ==============================================================================
 # V16.4.1 (2026-11-18)：主表增量寫入和墓碑/Undo 同一事務；只按明示 ID 刪除。
@@ -36,7 +35,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.3.7'
+FB_APP_RELEASE = 'V18.3.8'
 # V16.4 刪除墓碑統一修復 + 設定殭屍來源修復 + 跟投分頁崩潰修復 — 2026-11-18
 #
 #   背景 (用家 V16.3.1 部署後實測)：刪除 11 筆問題記錄後「刪了又跑出來，
@@ -2116,52 +2115,12 @@ def display_cumulative_metrics(df):
     st.divider()
 
 # ==========================================
-# 2b. CLV (收盤線價值) 追蹤與蒙地卡羅本金模擬 (V11.1 新增)
-#     只讀取現有資料欄位即時計算，不會改動資料庫 Schema 或任何現有功能
+# 2b. V18.3.8（2026-11-30）：CLV 統計函式已移除
+#     移除範圍：期間統計、分盤口、賽果關係、月度趨勢、歷史核證、近期診斷、
+#     CLV% 匯出欄。保留：收盤線寫入 (clv_apply_closing_odds)、賽前快照、
+#     T−30 自動下注。原因見交接手冊 2026-11-30 一節。
 # ==========================================
 
-def compute_bet_clv(r):
-    """Single-row compatibility helper; unknown evidence is not a zero."""
-    return classify_clv(r).clv
-
-
-def compute_legacy_bet_clv(r):
-    """V18 display-only metric: last same-line history quote, not verified closing evidence."""
-    try:
-        bt_raw = str(r.get('Bet_Type', ''))
-        if '即場' in bt_raw:
-            return None
-        bt = v9_clean_bt(bt_raw)
-        sel = str(r.get('Selection', ''))
-        if sel not in ('Home', 'Away', 'Over', 'Under'):
-            return None
-        ln = round(float(r.get('Initial_Line', 0.0)), 3)
-        odds = float(r.get('Initial_Odds'))
-        if not odds or odds <= 1.0:
-            return None
-        oh = json.loads(str(r.get('Odds_History', '[]')))
-        if not isinstance(oh, list) or len(oh) < 2:
-            return None
-        key = 'upper' if sel in ('Home', 'Over') else 'lower'
-        matched = []
-        for pos, h in enumerate(oh):
-            try:
-                raw_type = str(h.get('type', ''))
-                if '即場' in raw_type or v9_clean_bt(raw_type) != bt:
-                    continue
-                if round(float(h.get('line', 0.0)), 3) != ln:
-                    continue
-                v = float(h.get(key))
-                if v > 1.0:
-                    matched.append((pos, h, v))
-            except (TypeError, ValueError, AttributeError):
-                continue
-        if len(matched) < 2:
-            return None
-        matched.sort(key=lambda item: (_oh_sort_ts(item[1], item[0]), item[0]))
-        return odds / matched[-1][2] - 1.0
-    except Exception:
-        return None
 
 
 def merge_odds_history_snapshots(existing_json, new_snaps):
@@ -2315,101 +2274,8 @@ def render_clv_closing_updater(db_file, db_table):
         st.markdown("**最新快照（未必符合主 CLV）**")
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-def render_clv_period_stats(valid, *, archive=False):
-    """Present the overview, grouped stats, trend and details for one CLV source scope."""
-    valid = valid.copy()
-    title = "舊版價格差（歷史參考）" if archive else "CLV (收盤線價值) 追蹤"
-    label = "價格差" if archive else "CLV"
-    st.markdown(f"#### {title}")
-    if archive:
-        st.caption("舊版公式僅作歷史對照，可能含收盤回填或無法核實的入注。以下不計入正式 CLV。")
-    else:
-        st.caption("只計已結算且同線兩端已核證的注單。歷史馬會收盤及賽前快照分列來源；同一注只計一次。")
-    values = valid['CLV']
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("舊版可比對紀錄" if archive else "可計算 CLV 的注單", f"{len(valid):,} 注")
-    c2.metric(f"平均 {label}", f"{values.mean() * 100:+.2f}%" if len(values) else "無估計")
-    c3.metric(f"{label} 中位數", f"{values.median() * 100:+.2f}%" if len(values) else "無估計")
-    c4.metric("正價格差比率" if archive else "跑贏收盤線比率",
-              f"{values.gt(0).mean() * 100:.1f}%" if len(values) else "無估計")
-
-    valid['_bt'] = valid['Bet_Type'].astype(str).apply(v9_clean_bt)
-    valid['_unit'] = pd.to_numeric(valid['Unit_Profit'], errors='coerce')
-    st.markdown(f"##### 分盤口類型 {label} 統計")
-    st.caption("命中率以贏半或以上計；單位盈虧包含模擬注、不按注碼加權。"
-               "這些是歷史結果，不代表樣本外精準度或長期盈利。")
-    group_col = f'{label} 分組'
-    avg_col = f'平均{label}'
-    beat_col = '正價格差比率' if archive else '跑贏收盤率'
-    market_rows = []
-
-    def append_stats(market, group, part):
-        clv, unit = part['CLV'], part['_unit']
-        market_rows.append({'盤口類型': market, group_col: group, '注數': len(part),
-                            '命中率': unit.gt(0).mean() * 100,
-                            '單位盈虧': unit.sum(min_count=1),
-                            avg_col: clv.mean() * 100,
-                            beat_col: clv.gt(0).mean() * 100})
-
-    def append_signs(market, part):
-        clv = part['CLV']  # Partition by the raw sign, not the display precision.
-        for name, mask in (('正', clv.gt(0)), ('零', clv.eq(0)), ('負', clv.lt(0))):
-            append_stats(market, name, part.loc[mask])
-
-    for market, part in valid.groupby('_bt'):
-        append_stats(market, '小計', part)
-        append_signs(market, part)
-    if not valid.empty:
-        append_signs('全盤口', valid)
-        append_stats('全盤口', '合計', valid)
-    if market_rows:
-        table = pd.DataFrame(market_rows)
-        subtotal = table[group_col].isin(['小計', '合計'])
-        styled = table.style.apply(lambda col: np.where(subtotal, 'font-weight: bold', ''), axis=0)
-        st.dataframe(styled, width="stretch", height="content", hide_index=True, placeholder="-",
-                     column_config={
-                         '盤口類型': st.column_config.TextColumn(pinned=True),
-                         avg_col: st.column_config.NumberColumn(format='%+.2f%%'),
-                         beat_col: st.column_config.NumberColumn(format='%.1f%%'),
-                         '命中率': st.column_config.NumberColumn(format='%.1f%%'),
-                         '單位盈虧': st.column_config.NumberColumn(format='%+.2fU'),
-                     })
-    else:
-        st.info("尚無合資格的已結算注單。" if not archive else "尚無可比較的舊版價格差紀錄。")
-
-    valid['_month'] = valid['Match_Date'].fillna('').astype(str).str[:7]
-    monthly = valid[valid['_month'].str.fullmatch(r'\d{4}-(?:0[1-9]|1[012])')].groupby('_month')['CLV'].mean().sort_index()
-    st.markdown(f"##### 平均 {label} 按月趨勢")
-    if not monthly.empty:
-        st.line_chart(pd.DataFrame({f'平均{label}%': (monthly * 100).round(2)}), width="stretch")
-    else:
-        st.write("無月度數據")
-
-    st.markdown(f"##### 最近 15 注 {label} 明細")
-    cols = ['Date', 'Match', 'Bet_Type', 'Selection', 'Initial_Line', 'Initial_Odds', 'CLV', 'Result_Label']
-    if not archive:
-        cols.append('核證來源')
-    recent = valid.sort_values('_entry_order', ascending=False, kind='stable').head(15).reindex(columns=cols)
-    recent['CLV'] = (recent['CLV'] * 100).round(2)
-    if not recent.empty:
-        st.dataframe(recent.rename(columns={'CLV': f'{label}%'}), width="stretch", hide_index=True)
-    else:
-        st.write("無明細")
 
 
-def render_clv_summary(settled, classified):
-    columns = ['Date', 'Match_Date', 'Match', 'Bet_Type', 'Selection', 'Initial_Line',
-               'Initial_Odds', 'Unit_Profit', 'Result_Label', 'Odds_History']
-    data = settled.reindex(columns=list(dict.fromkeys([*settled.columns, *columns]))).copy()
-    data['_entry_order'] = data['Date'].map(lambda x: clv_local(x.strip() if isinstance(x, str) else x))
-    data['CLV'] = classified['clv'].where(classified['group'].isin(['snapshot', 'historical_verified'])).to_numpy()
-    data['核證來源'] = classified['group'].map({'snapshot': '賽前快照', 'historical_verified': '歷史馬會核證'}).to_numpy()
-    render_clv_period_stats(data[data['CLV'].notna()])
-    with st.expander("舊版價格差紀錄（不計入可計算 CLV 注單）"):
-        archive = data.loc[data['Date'].map(clv_report_period).notna()].copy()
-        archive['CLV'] = (pd.to_numeric(archive.apply(compute_legacy_bet_clv, axis=1), errors='coerce')
-                          if not archive.empty else pd.Series(dtype=float))
-        render_clv_period_stats(archive[archive['CLV'].notna()], archive=True)
 
 
 CLV_GROUPS = {
@@ -2425,166 +2291,58 @@ CLV_GROUPS = {
 }
 
 
-def render_clv_recent_diagnostics(df, classified):
-    """Explain eligibility for recent ledger entries without reading a second ledger."""
-    with st.expander("11 月 22 日起：為何有入注紀錄，仍未必有 CLV？"):
-        st.caption("只核對目前載入的帳本，按 2026-11-22 00:00 香港時間起的登記時間篩選。"
-                   "每筆只歸入一個原因；登記時間不是賽前入注證明。")
-        recent = df.get('Date', pd.Series(index=df.index, dtype=object)).map(clv_report_period).eq(1)
-        if not recent.any():
-            st.info("目前帳本在這段期間無有效登記時間的紀錄可供診斷。")
-            return
-        recent_groups = classified.loc[recent].copy()
-        reason = recent_groups['reason'].where(recent_groups['group'].eq('pending'), recent_groups['group'])
-        status = df.get('Status', pd.Series(index=df.index, dtype=object)).loc[recent]
-        settled = status.eq('Settled')
-        open_rows = status.fillna('').astype(str).str.strip().eq('Open')
-        other = ~(settled | open_rows)
-        counts = reason.value_counts()
-        st.write(f"近期帳本 {int(recent.sum()):,} 筆｜已結算 {int(settled.sum()):,} 筆｜"
-                 f"待結算 {int(open_rows.sum()):,} 筆｜其他狀態 {int(other.sum()):,} 筆")
-        definitions = {
-            'snapshot': '入注及收盤證據齊全（已結算才計入 CLV）',
-            'historical_verified': '歷史入注及馬會同線收盤已核證（已結算才計入 CLV）',
-            'historical_unknown': '缺可核對的賽前入注標記',
-            'historical_late': '賽日後登記，缺賽前入注標記',
-            'entry_invalid': '有入注標記，但與時間或注單不符',
-            'no_archive': '已核實入注，缺可核對的完場收盤報價',
-            'line_changed': '已核實入注，但收盤轉線',
-            'not_after_entry': '收盤報價未晚於入注，亦未證實是同一筆',
-            'too_early': '最後報價距開賽超過 15 分鐘',
-            'kickoff_conflict': '入注與收盤證據的開賽時間不符',
-            'close_conflict': '同時收盤報價有衝突',
-            'follow': '用家跟投副本',
-            'out_of_scope': '即場、非適用盤口或入注欄位不完整',
-        }
-        settled_counts, open_counts = reason[settled].value_counts(), reason[open_rows].value_counts()
-        st.table(pd.DataFrame([
-            {'核對結果': label, '全部': int(counts[code]), '已結算': int(settled_counts.get(code, 0)),
-             '待結算': int(open_counts.get(code, 0)), '其他': int(reason[other].eq(code).sum())}
-            for code, label in definitions.items() if code in counts
-        ]))
 
 
-def render_clv_section(df, classified=None):
-    st.markdown("#### 賽前快照證據分組（V18.1）")
-    st.caption("本區顯示報價證據覆蓋，並非預測命中率。"
-               "原始價格 CLV = 記錄入注賠率 ÷ 同場、同方向、同線的近收盤賠率 − 1。"
-               "對照用完場後取得的最後一筆賽前報價：開賽前 15 分鐘內晚於入注，"
-               "或獨立證實入注時已採用同一筆末筆報價。"
-               "這是可核對的收盤近似，不是馬會成交證明、去水 EV 或盈利保證。")
+
+
+
+
+
+
+
+
+
+
+def render_evidence_cover(df):
+    """V18.3.8：只列賽前快照證據覆蓋（注數），不計算、不顯示任何 CLV 統計。
+
+    CLV 統計（平均 CLV、分盤口 CLV、賽果關係、月度趨勢、歷史核證、近期診斷）
+    已於 2026-11-30 按用家決定移除。分類本身仍保留，因為收盤線上傳與 T−30
+    自動下注需要它判斷證據是否齊全。
+    """
     if df is None or df.empty:
         st.info("尚無注單可檢視。")
         return
-    if classified is None:
-        classified = _v16_clv_rows(df)
-    buckets = classified.group.value_counts()
-    settled_buckets = classified.loc[df.Status.eq('Settled'), 'group'].value_counts()
-    matched = classified.group.eq('snapshot') & df.Status.eq('Settled')
-    valid = df.loc[matched].copy()
-    valid['CLV%'] = classified.loc[matched, 'clv'].to_numpy() * 100
-    valid['對照賠率'] = classified.loc[matched, 'closing'].to_numpy()
-    valid['對照時間'] = classified.loc[matched, 'close_time'].to_numpy()
-    c1, c2, c3 = st.columns(3)
-    c1.metric("主樣本", f"{len(valid):,} 注")
-    c2.metric("主樣本平均 CLV", f"{valid['CLV%'].mean():+.2f}%" if len(valid) else "無估計")
-    c3.metric("實際零變動", f"{valid['CLV%'].eq(0).sum():,} 注" if len(valid) else "無樣本")
-    st.dataframe(pd.DataFrame([
-        {'分組': label, '全部注數': int(buckets.get(code, 0)), '已結算': int(settled_buckets.get(code, 0))}
-        for code, label in CLV_GROUPS.items()
-    ]), width="stretch", hide_index=True)
-    if valid.empty:
-        st.info("暫未有出入兩端證據俱全的注單。舊收盤回填及無法核對的紀錄不計入平均，也不填作 0%。")
-        return
-    for name, g in valid.groupby('Bet_Type'):
-        st.write(f"{name}：{len(g)} 注，平均 {g['CLV%'].mean():+.2f}%。")
-    sys = pd.to_numeric(valid.System_Stake, errors='coerce')
-    usr = pd.to_numeric(valid.User_Stake, errors='coerce')
-    st.caption(f"主樣本：雙方 $0 模擬 {int((sys.eq(0) & usr.eq(0)).sum())} 注；"
-               f"系統注碼 >0 {int(sys.gt(0).sum())} 注；用家注碼 >0 {int(usr.gt(0).sum())} 注。"
-               "兩個有注碼組別可能重疊；帳面注碼不證明實際成交。")
-    cols = ['Date', 'Match', 'Bet_Type', 'Selection', 'Initial_Line', 'Initial_Odds', '對照賠率', '對照時間', 'CLV%']
-    ordered = valid.assign(_entry_order=valid['Date'].map(clv_local))
-    st.dataframe(ordered.sort_values('_entry_order', ascending=False, kind='stable').head(15)[cols].round({'CLV%': 2}),
-                 width="stretch", hide_index=True)
+    classified = _v16_clv_rows(df)
+    status = df.get('Status', pd.Series(index=df.index, dtype=object))
+    settled = status.eq('Settled')
+    rows = []
+    for code, label in CLV_GROUPS.items():
+        mask = classified['group'].eq(code)
+        rows.append({'分組': label, '全部注數': int(mask.sum()),
+                     '已結算': int((mask & settled).sum())})
+    main = classified['group'].eq('snapshot')
+    c1, c2 = st.columns(2)
+    c1.metric("帳本注單", f"{len(df):,} 注")
+    c2.metric("兩端證據俱全", f"{int(main.sum()):,} 注")
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.caption("本區只作資料完整度核對，不計算 CLV 平均值，也不代表預測命中率。")
 
 
-def render_historical_clv_batch(evidence_status, rows, evidence):
-    with st.expander("歷史 CLV 核證｜馬會賽前最後賠率"):
-        if evidence_status == 'unavailable':
-            st.warning("暫時無法讀取正式核證旁表；不是零筆。現有賽前快照仍可查看。")
-            return
-        if evidence is None:
-            st.info("目前未讀到正式核證旁表；本機匯出不會當作正式結果。")
-            return
-        settled = [r for r in rows if r["狀態"] == "已結算"]
-        added = sum(r["主統計核證來源"] == "歷史馬會核證" for r in settled)
-        stored = len({r["bet_id"] for r in evidence})
-        avg = f"{sum(r['CLV%'] for r in settled) / len(settled):+.2f}%" if settled else "無估計"
-        st.write(f"旁表 {stored:,} 筆｜配對 {len(rows):,} 筆｜已結算 {len(settled):,} 筆｜"
-                 f"待結算 {len(rows)-len(settled):,} 筆｜未能配對 {stored-len(rows):,} 筆")
-        st.caption(f"這批已結算平均 {avg}；主統計新增 {added:,} 筆，其餘重疊樣本由原賽前快照計一次。"
-                   "待結算可看價格，不計入平均；對照價不是報價時間或實際成交證明。")
-        if rows:
-            choice = st.radio("歷史批次狀態", ["全部", "已結算", "待結算"], horizontal=True,
-                              key='historical_clv_batch_filter')
-            details = pd.DataFrame(r for r in rows if choice == "全部" or r["狀態"] == choice)
-            if details.empty:
-                st.info("這個狀態目前沒有核證紀錄。")
-            else:
-                st.dataframe(details.sort_values("登記時間", ascending=False), width="stretch",
-                             hide_index=True, column_config={"CLV%": st.column_config.NumberColumn(format="%.2f")})
-
-
-@st.cache_data(ttl=120, max_entries=1, show_spinner=False)
-def _historical_clv_cached():
-    engine = _v163_sql_engine()
-    if engine is None:
-        raise RuntimeError("SQL unavailable")
-    with engine.connect() as conn:
-        return historical_clv_sql_rows(conn)
-
-
-def _historical_clv_load(db_table):
-    if db_table != 'football_bets' or not _has_secret('DB_URL'):
-        return 'not_configured', None
-    try:
-        return 'ok', _historical_clv_cached()
-    except Exception:
-        return 'unavailable', None
-
-
-def render_clv_tab(df, db_file, db_table, sys_bankroll, *, historical=None):
-    st.subheader("CLV (收盤線價值) 追蹤與蒙地卡羅本金模擬")
+def render_bankroll_tab(df, db_file, db_table, sys_bankroll):
+    """V18.3.8：原「CLV 與本金模擬」分頁，只保留本金模擬、證據覆蓋與讓球驗證。"""
+    st.subheader("🎲 蒙地卡羅本金模擬、證據覆蓋與讓球前向驗證")
     render_clv_closing_updater(db_file, db_table)
     st.divider()
-    settled_mask = df.get('Status', pd.Series(index=df.index, dtype=object)).eq('Settled')
-    settled = df.loc[settled_mask].copy()
-    try:
-        classified = _v16_clv_rows(df)
-        if historical is None:
-            render_clv_summary(settled, classified.loc[settled_mask])
-            render_clv_recent_diagnostics(df, classified)
-        else:
-            hist_status, evidence = historical
-            display, formal, batch_rows = overlay_historical_clv(df, classified, evidence)
-            closed = display.get('Status', pd.Series(index=display.index, dtype=object)).eq('Settled')
-            render_clv_summary(display.loc[closed], formal.loc[closed])
-            render_historical_clv_batch(hist_status, batch_rows, evidence)
-            render_clv_recent_diagnostics(display, formal)
-    except Exception as e:
-        classified = None
-        st.error(f"CLV 追蹤發生錯誤：{e}")
-    st.divider()
+    status = df.get('Status', pd.Series(index=df.index, dtype=object))
+    settled = df.loc[status.eq('Settled')].copy()
     try:
         render_monte_carlo_section(settled, sys_bankroll)
     except Exception as e:
         st.error(f"蒙地卡羅模擬發生錯誤：{e}")
     st.divider()
-    try:
-        render_clv_section(df, classified)
-    except Exception as e:
-        st.error(f"賽前快照證據分組發生錯誤：{e}")
+    with st.expander("賽前快照證據覆蓋（只列組別注數）"):
+        render_evidence_cover(df)
     with st.expander("讓球前向驗證：模型與同期去水市場對照"):
         render_handicap_audit(df)
 
@@ -7759,12 +7517,8 @@ def preview_db_dialog(df_db, df_cap, db_file, capital_file, db_table, cap_table)
         st.caption("💡 原始單位利潤包含未下注注單的賠率結果；系統/用家單位利潤僅計算有實際下注 (Stake>0) 的注單，與全局模型一致。")
         st.divider()
 
-        # Reporting only: retain the CLV% export header; missing evidence stays blank.
-        clv_rows = _v16_clv_rows(df_db)
-        if mask is not None:
-            clv_rows = clv_rows.loc[mask]
-        show_df['CLV%'] = (clv_rows['clv'].where(show_df['Status'].eq('Settled')) * 100).round(2).to_numpy()
-        show_df['CLV_組別'] = clv_rows['group'].map(CLV_GROUPS).to_numpy()
+        # V18.3.8：CLV% 及 CLV 組別已從預覽與匯出移除（2026-11-30 用家決定，
+        # CLV 統計對其沒有作用），同時省去每次預覽的整表 CLV 分類運算。
 
         summary_data = {col: None for col in show_df.columns}
         if 'ID' in summary_data: summary_data['ID'] = "TOTAL (總計)"
@@ -13293,7 +13047,7 @@ def main():
     v1511_render_sched_status()   # V15.11：每日排程背景檢查 (每 5 分鐘)
     v16_render_clv_recorder()     # V16：開賽前 CLV 記錄器背景檢查 (每 5 分鐘)
 
-    t_pre, t_follow, t_inplay, t_settle, t_ai, t_time_pnl, t_clv = st.tabs(["📝 賽前建檔與投注", "👤 用家跟投", "⏱️ 即場賽事與預測", "⚖ 賽果結算與管理", "🤖 全局模型", "📅 時間維度盈虧記錄分析", "🎯 CLV 與本金模擬"])
+    t_pre, t_follow, t_inplay, t_settle, t_ai, t_time_pnl, t_clv = st.tabs(["📝 賽前建檔與投注", "👤 用家跟投", "⏱️ 即場賽事與預測", "⚖ 賽果結算與管理", "🤖 全局模型", "📅 時間維度盈虧記錄分析", "🎲 本金模擬與讓球驗證"])
 
     with t_pre:
         st.subheader("📝 賽事建檔與智能盤口走勢分析")
@@ -15308,8 +15062,9 @@ def main():
         render_time_dimension_pnl_tab(df_settled_tdp, sys_bankroll, sys_max_stake)
 
     with t_clv:
-        render_clv_tab(st.session_state.df_db, db_file, db_table, sys_bankroll,
-                       historical=_historical_clv_load(db_table))
+        # V18.3.8：CLV 統計分頁已移除（見 2026-11-30 交接記錄）；只保留本金模擬、
+        # 賽前快照證據覆蓋與讓球前向驗證。收盤線寫入與 T−30 自動下注不受影響。
+        render_bankroll_tab(st.session_state.df_db, db_file, db_table, sys_bankroll)
 
     with t_ai:
         st.subheader("🤖 全局模型與績效分析")

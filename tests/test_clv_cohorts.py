@@ -210,203 +210,74 @@ class Archive(unittest.TestCase):
 
 
 class StreamlitPanel(unittest.TestCase):
-    shared = {"CLV_GROUPS", "_V16_CLV_HOLDER", "_v16_db_content_sig", "_v16_clv_rows"}
+    """V18.3.8：CLV 統計已移除，改為驗證新的證據覆蓋、分頁接線與匯出欄。"""
 
-    def boot(self, rows, *, full=False, historical=None):
-        names = self.shared | {"render_clv_section"}
-        if full:
-            names |= {"render_clv_tab", "render_clv_summary", "render_clv_period_stats", "render_clv_recent_diagnostics",
-                      "render_handicap_audit", "compute_legacy_bet_clv", "render_historical_clv_batch",
-                      "v9_clean_bt", "_oh_sort_ts", "parse_dt_for_comparison", "v10_parse_time",
-                      "get_hkt_now", "HKT", "render_monte_carlo_section", "build_mc_records",
-                      "run_bankroll_simulation"}
+    shared = {"CLV_GROUPS", "_V16_CLV_HOLDER", "_v16_db_content_sig", "_v16_clv_rows",
+              "render_evidence_cover"}
+
+    def boot(self, rows, *, extra=(), prefix="", suffix=""):
+        names = self.shared | set(extra)
         wrapper = ("import pandas as pd\nimport numpy as np\nimport streamlit as st\nimport json, re\n"
                    "from datetime import datetime, timedelta, timezone\n"
-                   "from fb_app_clv_cohorts import classify as classify_clv, ENTRY as CLV_ENTRY, local as clv_local, report_period as clv_report_period\n"
+                   "from fb_app_clv_cohorts import classify as classify_clv, ENTRY as CLV_ENTRY, local as clv_local\n"
                    "from fb_app_handicap_audit import handicap_audit\n"
-                   "from fb_app_historical_clv import overlay as overlay_historical_clv\n"
-                   + "\n".join(ast.unparse(n) for n in nodes(names))
+                   + "\n".join(ast.unparse(n) for n in nodes(names)) + "\n"
+                   + prefix
                    + f"\nframe = pd.DataFrame({rows!r}, index=list(range(719, 719+{len(rows)})))\n"
-                   + ("def render_clv_closing_updater(*_): st.button('收盤更新測試替身')\n"
-                      f"render_clv_tab(frame, None, None, 10000, historical={historical!r})\n"
-                      if full else "render_clv_section(frame)\n")
-                   + "st.session_state['groups'] = _v16_clv_rows(frame).group.tolist()\n"
-                   + "assert _v16_clv_rows(frame) is _v16_clv_rows(frame)\n"
-                   + "if len(frame):\n"
-                   + "    changed = frame.copy(); changed['Note'] = '用家跟投'\n"
-                   + "    assert _v16_clv_rows(changed).group.eq('follow').all()\n")
+                   + suffix)
         at = AppTest.from_string(wrapper).run()
         self.assertFalse(at.exception)
         self.assertFalse(at.error)
         return at
 
-    def test_history_filter_uses_live_status_and_has_no_duplicate_summary(self):
-        from test_historical_clv import sample
-        b, h = sample()
-        pending = base(**b)
-        old = base(ID="prior", Date="2026-11-20 15:01", Match_Date="2026-11-20")
-        at = self.boot([pending, old], full=True, historical=("ok", [h]))
-        self.assertTrue(any("待結算 1 筆" in x.value for x in at.markdown))
-        self.assertEqual(next(x for x in at.metric if x.label == "可計算 CLV 的注單").value, "0 注")
-        at.radio(key="historical_clv_batch_filter").set_value("已結算").run()
-        self.assertTrue(any("這個狀態目前沒有核證紀錄" in x.value for x in at.info))
-        at = self.boot([pending, old], full=True, historical=("ok", [dict(h, Status="Settled")]))
-        self.assertEqual(next(x for x in at.metric if x.label == "可計算 CLV 的注單").value, "1 注")
-        self.assertEqual(next(x for x in at.metric if x.label == "平均 CLV").value, "+13.85%")
-        self.assertEqual(sum("#### CLV (收盤線價值) 追蹤" == x.value for x in at.markdown), 1)
-
-    def test_history_unavailable_preserves_native_snapshot(self):
-        live = marked(quote(KICK - timedelta(minutes=2), price=1.80))
-        at = self.boot([live], full=True, historical=("unavailable", None))
-        self.assertTrue(any("不是零筆" in x.value for x in at.warning))
-        self.assertEqual(next(x for x in at.metric if x.label == "可計算 CLV 的注單").value, "1 注")
-
-    def test_reports_empty_as_missing_and_legitimate_zero_as_zero(self):
+    def test_evidence_cover_lists_group_counts_without_any_clv_statistic(self):
         legacy = base(ID="legacy", Date="2026-11-24 11:00")
-        at = self.boot([legacy])
-        self.assertEqual([m.value for m in at.metric], ["0 注", "無估計", "無樣本"])
-        at = self.boot([legacy, marked(quote(KICK-timedelta(minutes=2)))])
-        self.assertEqual([m.value for m in at.metric], ["1 注", "+0.00%", "1 注"])
-        self.assertEqual(at.session_state["groups"], ["historical_late", "snapshot"])
+        rows = [legacy, marked(quote(KICK - timedelta(minutes=2)))]
+        at = self.boot(rows, suffix="render_evidence_cover(frame)\n")
+        self.assertEqual({m.label for m in at.metric}, {"帳本注單", "兩端證據俱全"})
+        self.assertEqual([m.value for m in at.metric if m.label == "帳本注單"], ["2 注"])
+        self.assertEqual([m.value for m in at.metric if m.label == "兩端證據俱全"], ["1 注"])
+        table = at.dataframe[0].value
+        self.assertEqual(table.columns.tolist(), ["分組", "全部注數", "已結算"])
+        self.assertEqual(int(table["全部注數"].sum()), 2)
+        self.assertFalse(any("CLV" in column for column in table.columns))
+        self.assertFalse(any("CLV" in m.label for m in at.metric))
 
-    def test_single_view_keeps_archive_outside_official_counts_and_preserves_order(self):
-        def history(close):
-            # Reverse storage order to check date ordering; wrong lines must not be used.
-            return json.dumps([quote(KICK-timedelta(minutes=1), price=close),
-                               quote(KICK, price=1.10, line=3),
-                               quote(QUOTED)])
+    def test_evidence_cover_handles_empty_ledger(self):
+        at = self.boot([], suffix="render_evidence_cover(frame)\n")
+        self.assertTrue(any("尚無注單可檢視" in x.value for x in at.info))
+        self.assertFalse(at.dataframe)
 
-        rows = [
-            base(ID="old", Date="2026-10-20 23:00", Match_Date="2026-10-20", Match="較早紀錄",
-                 Odds_History=history(1.95), Unit_Profit=-1),
-            base(ID="new", Match="較新紀錄", Odds_History=history(1.80), Unit_Profit=.95,
-                 System_Stake=10, System_Profit=9.5, Result_Label="全贏"),
-            base(ID="pending", Status="Pending", Odds_History=history(1.80)),
-            base(ID="single", Odds_History=json.dumps([quote(QUOTED)])),
-            base(ID="live", Bet_Type="入球大小 (即場)", Odds_History=history(1.80)),
-            base(ID="bad-date", Date="2026-11-22", Odds_History=history(1.80)),
-            marked(quote(QUOTED), Match="可證明同價"),
-        ]
-        at = self.boot(rows, full=True)
+    def test_bankroll_tab_keeps_simulation_and_drops_clv_statistics(self):
+        rows = [base(ID="old", Date="2026-10-20 23:00", Match_Date="2026-10-20"),
+                marked(quote(KICK - timedelta(minutes=2)))]
+        stubs = ("def render_clv_closing_updater(*_): st.button('收盤更新測試替身')\n"
+                 "def render_monte_carlo_section(*_): st.markdown('#### 🎲 蒙地卡羅本金模擬')\n"
+                 "def render_handicap_audit(*_): st.write('讓球核對測試替身')\n")
+        at = self.boot(rows, extra={"render_bankroll_tab"}, prefix=stubs,
+                       suffix="render_bankroll_tab(frame, None, None, 10000)\n")
         headings = [m.value for m in at.markdown]
-        order = ["#### CLV (收盤線價值) 追蹤", "##### 分盤口類型 CLV 統計",
-                 "##### 平均 CLV 按月趨勢",
-                 "##### 最近 15 注 CLV 明細", "#### 🎲 蒙地卡羅本金模擬", "#### 賽前快照證據分組（V18.1）"]
-        self.assertEqual(sorted(headings.index(heading) for heading in order),
-                         [headings.index(heading) for heading in order])
-        self.assertEqual(headings.count("##### 分盤口類型 CLV 統計"), 1)
-        self.assertFalse(any("與賽果的關係" in heading for heading in headings))
-        self.assertEqual(headings.count("##### 最近 15 注 CLV 明細"), 1)
-        self.assertEqual(len(at.tabs), 0)
-        self.assertEqual([m.value for m in at.metric if m.label == "可計算 CLV 的注單"], ["1 注"])
-        self.assertEqual([m.value for m in at.metric if m.label == "舊版可比對紀錄"], ["2 注"])
-        self.assertEqual([m.value for m in at.metric if m.label == "平均 CLV"], ["+0.00%"])
-        price_details = [d.value for d in at.dataframe if "價格差%" in d.value.columns]
-        self.assertEqual(price_details[0]["Match"].tolist(), ["較新紀錄", "較早紀錄"])
-        self.assertEqual(price_details[0]["價格差%"].tolist(), [8.33, 0.0])
-        official = next(d.value for d in at.dataframe if "CLV 分組" in d.value.columns)
-        legacy = next(d.value for d in at.dataframe if "價格差 分組" in d.value.columns)
-        self.assertEqual(official.iloc[-1]["注數"], 1)
-        self.assertEqual(legacy.iloc[-1]["注數"], 2)
-        self.assertAlmostEqual(legacy.iloc[-1]["單位盈虧"], -.05)
-        self.assertFalse(any("實注單位盈虧" in d.value.columns for d in at.dataframe))
-        evidence = next(d.value for d in at.dataframe if "全部注數" in d.value.columns)
-        self.assertEqual(evidence["全部注數"].sum(), 7)
-        self.assertEqual(evidence["已結算"].sum(), 6)
-        at.selectbox(key="mc_account").select("User").run()
-        self.assertFalse(at.exception)
-        self.assertFalse(at.error)
-        self.assertTrue(any("User 帳戶" in m.value for m in at.info))
+        self.assertEqual(headings.count("#### 🎲 蒙地卡羅本金模擬"), 1)
+        self.assertFalse(any("CLV" in heading for heading in headings))
+        self.assertFalse(any("CLV" in m.label for m in at.metric))
+        self.assertEqual([b.label for b in at.button], ["收盤更新測試替身"])
+        table = at.dataframe[0].value
+        self.assertIn("分組", table.columns)
+        self.assertIn("讓球核對測試替身", [w.value for w in at.markdown])
 
-    def test_combined_market_table_splits_raw_sign_and_reconciles_unit_results(self):
-        # Tiny positive and negative values both round to 0.00% in the UI.
-        rows = [
-            dict(CLV=1e-7, Bet_Type="入球大小", Unit_Profit="0.45", System_Stake=0),
-            dict(CLV=0.02, Bet_Type="入球大小", Unit_Profit=-1, System_Stake=100),
-            dict(CLV=0.0, Bet_Type="入球大小", Unit_Profit=0, System_Stake=100),
-            dict(CLV=-1e-7, Bet_Type="讓球", Unit_Profit=0.9, System_Stake=0),
-            dict(CLV=-0.01, Bet_Type="讓球", Unit_Profit=-0.5, System_Stake=100),
-        ]
-        scope = "\n".join(ast.unparse(n) for n in nodes({"render_clv_period_stats", "v9_clean_bt"}))
-        at = AppTest.from_string(
-            f"import numpy as np\nimport pandas as pd\nimport streamlit as st\n{scope}\n"
-            f"frame = pd.DataFrame({rows!r})\n"
-            "frame['Match_Date'] = '2026-11-23'\n"
-            "frame['_entry_order'] = range(len(frame))\n"
-            "render_clv_period_stats(frame)\n"
-        ).run()
-        self.assertFalse(at.exception)
-        df = at.dataframe[0].value
-        self.assertEqual(df.columns.tolist(),
-                         ["盤口類型", "CLV 分組", "注數", "命中率", "單位盈虧", "平均CLV", "跑贏收盤率"])
-        self.assertEqual(df[["盤口類型", "CLV 分組"]].values.tolist(),
-                         [[market, name] for market in ("入球大小", "讓球")
-                          for name in ("小計", "正", "零", "負")] +
-                         [["全盤口", name] for name in ("正", "零", "負", "合計")])
-        df = df.set_index(["盤口類型", "CLV 分組"])
-        expected = {
-            ("入球大小", "小計"): (3, 100/3, -.55),
-            ("入球大小", "正"): (2, 50, -.55),
-            ("入球大小", "零"): (1, 0, 0),
-            ("讓球", "小計"): (2, 50, .40),
-            ("讓球", "負"): (2, 50, .40),
-            ("全盤口", "正"): (2, 50, -.55),
-            ("全盤口", "零"): (1, 0, 0),
-            ("全盤口", "負"): (2, 50, .40),
-            ("全盤口", "合計"): (5, 40, -.15),
-        }
-        for idx, (count, hit, units) in expected.items():
-            with self.subTest(row=idx):
-                self.assertEqual(df.loc[idx, "注數"], count)
-                self.assertAlmostEqual(df.loc[idx, "命中率"], hit)
-                self.assertAlmostEqual(df.loc[idx, "單位盈虧"], units)
-        for idx in (("入球大小", "負"), ("讓球", "正"), ("讓球", "零")):
-            self.assertEqual(df.loc[idx, "注數"], 0)
-            self.assertTrue(df.loc[idx, ["平均CLV", "跑贏收盤率", "命中率", "單位盈虧"]].isna().all())
-        self.assertAlmostEqual(df.loc[("全盤口", "合計"), "平均CLV"], .2)
-        self.assertEqual(df.loc[("全盤口", "合計"), "跑贏收盤率"], 40)
-
-    def test_empty_ledger_shows_only_one_set_of_headings(self):
-        at = self.boot([], full=True)
-        self.assertEqual(len(at.tabs), 0)
-        self.assertEqual(sum(m.value == "##### 平均 CLV 按月趨勢" for m in at.markdown), 1)
-        self.assertEqual([m.value for m in at.metric if m.label == "可計算 CLV 的注單"], ["0 注"])
-        self.assertTrue(any("無有效登記時間的紀錄" in m.value for m in at.info))
-
-    def test_recent_diagnostics_read_only_status_and_evidence_counts(self):
-        final = quote(KICK-timedelta(minutes=2))
-        rows = [
-            base(Note="", Match="未有標記"),
-            marked(Match="缺收盤"),
-            marked(quote(KICK-timedelta(minutes=2), line=2.5), Match="轉線"),
-            marked(final, Status="Open", Match="未結算"),
-            marked(final, Match="已結算"),
-            marked(final, Status="Unknown", Match="其他"),
-            base(Date="2026-11-21 14:00"),
-            base(Date="2026-11-22"),
-        ]
-        at = self.boot(rows, full=True)
-        self.assertIn("近期帳本 6 筆｜已結算 4 筆｜待結算 1 筆｜其他狀態 1 筆",
-                      [m.value for m in at.markdown])
-        t = next(el.value for el in at.table if "核對結果" in el.value.columns)
-        self.assertEqual(t[["全部", "已結算", "待結算", "其他"]].sum().tolist(), [6, 4, 1, 1])
-        good = t[t["核對結果"].str.startswith("入注及收盤證據齊全")].iloc[0]
-        self.assertEqual(good[["全部", "已結算", "待結算", "其他"]].tolist(), [3, 1, 1, 1])
-        self.assertEqual([m.value for m in at.metric if m.label == "可計算 CLV 的注單"], ["1 注"])
-
-    def test_preview_excel_and_csv_keep_missing_distinct_from_zero(self):
+    def test_preview_excel_and_csv_export_without_clv_columns(self):
         preview, = nodes({"preview_db_dialog"})
         # Run the actual bets tab, avoiding unrelated management and any data writes.
         preview.body = preview.body[:2]
         preview.decorator_list = []
         names = self.shared | {"_v16_search_mask", "_V16_LIGHT_SEARCH_COLS", "_V16_JSON_HEAVY_COLS"}
         rows = [base(ID="old", Odds_History=json.dumps([quote(QUOTED), quote(ENTRY_AT)])),
-                marked(quote(KICK-timedelta(minutes=2)))]
+                marked(quote(KICK - timedelta(minutes=2)))]
         setup = ("import io\nimport pandas as pd\nimport streamlit as st\n"
-                   "from unittest.mock import patch\n"
-                   "from fb_app_clv_cohorts import classify as classify_clv, ENTRY as CLV_ENTRY\n"
-                   + "\n".join(ast.unparse(n) for n in [*nodes(names), preview])
-                   + f"\nframe = pd.DataFrame({rows!r})\n")
+                 "from unittest.mock import patch\n"
+                 "from fb_app_clv_cohorts import classify as classify_clv, ENTRY as CLV_ENTRY\n"
+                 + "\n".join(ast.unparse(n) for n in [*nodes(names), preview])
+                 + f"\nframe = pd.DataFrame({rows!r})\n")
         for fmt, reader in (("xlsx", "read_excel"), ("csv", "read_csv")):
             force_csv = ", patch.object(pd.DataFrame, 'to_excel', side_effect=RuntimeError)" if fmt == "csv" else ""
             run = (f"with patch.object(st, 'download_button') as download{force_csv}:\n"
@@ -417,9 +288,43 @@ class StreamlitPanel(unittest.TestCase):
             at = AppTest.from_string(setup + run).run()
             self.assertFalse(at.exception)
             for table in (at.dataframe[0].value, at.session_state["export"]):
-                self.assertTrue(pd.isna(table.loc[0, "CLV%"]))
-                self.assertEqual(table.loc[1, "CLV%"], 0.0)
-                self.assertEqual(table.loc[1, "CLV_組別"], "可核對賽前快照")
+                self.assertNotIn("CLV%", table.columns)
+                self.assertNotIn("CLV_組別", table.columns)
+                self.assertEqual(table["ID"].iloc[0], "old")
+                self.assertEqual(table["ID"].iloc[-1], "TOTAL (總計)")
+                self.assertEqual(len(table), 3)
+
+
+class RemovedSurface(unittest.TestCase):
+    """防止 CLV 統計被無聲加回來，也防止接線被改回舊分頁。"""
+
+    REMOVED = ("render_clv_tab", "render_clv_section", "render_clv_summary", "render_clv_period_stats",
+               "render_clv_recent_diagnostics", "render_historical_clv_batch", "_historical_clv_cached",
+               "_historical_clv_load", "compute_bet_clv", "compute_legacy_bet_clv")
+
+    def test_clv_statistic_functions_are_gone(self):
+        source = APP.read_text()
+        defined = {n.name for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)}
+        self.assertEqual([name for name in self.REMOVED if name in defined], [])
+        for name in self.REMOVED:
+            self.assertNotIn(name, source)
+        self.assertNotIn("'CLV%'", source)
+        self.assertNotIn("'CLV_組別'", source)
+        self.assertNotIn('"CLV%"', source)
+
+    def test_tab_wiring_and_release_marker(self):
+        source = APP.read_text()
+        self.assertIn("render_bankroll_tab(st.session_state.df_db", source)
+        self.assertIn("🎲 本金模擬與讓球驗證", source)
+        self.assertNotIn("🎯 CLV 與本金模擬", source)
+        self.assertIn("FB_APP_RELEASE = 'V18.3.8'", source)
+
+    def test_auto_bet_and_closing_evidence_are_still_present(self):
+        source = APP.read_text()
+        for name in ("clv_apply_closing_odds", "render_clv_closing_updater", "v16_render_clv_recorder",
+                     "_v18_clv_then_slot", "_v16_clv_body", "_v16_clv_rows"):
+            self.assertIn(name, source)
+        self.assertIn("def render_bankroll_tab", source)
 
 
 if __name__ == "__main__":
