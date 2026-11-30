@@ -1,5 +1,135 @@
 # FB-app 項目交接手冊
 
+## 2026-11-30｜V18.3.8 移除 CLV 統計並上線（保留自動下注與收盤線）
+
+處理帳戶：perpcompfb1+1@protonmail.com。本節記錄一次已完成的程式改動及部署。與上一節（同日 egress 診斷）不同，本節的改動已推上 `main` 並經 Streamlit 自動重新部署，正式站版本為 **V18.3.8**。
+
+### 用家決定與範圍
+
+用家原本問「刪除 CLV 相關功能可否解決超額，CLV 對其沒有作用」。診斷已證超額來自讀取層而非 CLV 本身，但用家仍明確指示：**只刪 CLV 統計**。因此本次只拆走統計展示面，不碰任何會影響下注、結算或模型學習的資料鏈路。
+
+| 已移除 | 已保留（不可再刪） |
+| --- | --- |
+| CLV 期間統計（平均／中位數／跑贏比率） | `clv_apply_closing_odds` 收盤線寫入 |
+| 分盤口類型 CLV 統計 | `render_clv_closing_updater` 收盤線上傳介面 |
+| 平均 CLV 按月趨勢 | V16 CLV 記錄器 `v16_render_clv_recorder` |
+| 最近 15 注 CLV 明細 | `_v18_clv_then_slot`（T−30 自動下注） |
+| CLV 與賽果關係 | `_v16_clv_body` 賽前快照寫入 |
+| 歷史馬會核證批次（`render_historical_clv_batch`） | `_v16_clv_rows` 分類（只保留證據覆蓋用途） |
+| 近期 CLV 診斷 | 蒙地卡羅本金模擬 |
+| 舊版價格差對照（archive） | 讓球前向驗證（`render_handicap_audit`） |
+| 預覽與 Excel／CSV 匯出的 `CLV%`、`CLV_組別` 欄 | 賽前快照與 `Odds_History` 全部資料 |
+
+分頁由「🎯 CLV 與本金模擬」改為「🎲 本金模擬與讓球驗證」，內容依次為：收盤線更新按鈕、蒙地卡羅本金模擬、「賽前快照證據覆蓋」摺疊區（只列各組別注數，不計平均值）、「讓球前向驗證」摺疊區。
+
+### 程式改動
+
+- 檔案：`FB-app.py`（+51／−296 行）、`tests/test_clv_cohorts.py`（+87／−182 行）。
+- 刪除函式：`render_clv_tab`、`render_clv_section`、`render_clv_summary`、`render_clv_period_stats`、`render_clv_recent_diagnostics`、`render_historical_clv_batch`、`_historical_clv_cached`、`_historical_clv_load`、`compute_bet_clv`、`compute_legacy_bet_clv`。
+- 新增函式：`render_evidence_cover`（只列證據覆蓋注數）、`render_bankroll_tab`（新分頁入口）。
+- 移除匯出欄時同步移走預覽時的整表 CLV 分類運算，預覽對話框載入略快；`_v16_clv_rows` 本身保留，供證據覆蓋使用。
+- `FB_APP_RELEASE` 由 `V18.3.7` 改為 `V18.3.8`；`CLV_GROUPS` 常數保留（證據覆蓋與分類仍用）。
+- 沒有改動資料表、Supabase 設定、Secrets、排程或任何寫入路徑；不需要 SQL 遷移。
+
+### 測試
+
+- `tests/test_clv_cohorts.py` 改寫：移除針對已刪函式的 8 個測試，新增 5 個——證據覆蓋只出組別注數且無任何 CLV 指標；空帳本不出表；新分頁保留模擬與讓球驗證、不出 CLV 標題；匯出（xlsx 及 CSV 降級路徑）不含 `CLV%`／`CLV_組別`；以及原始碼層面的防回歸檢查（已刪函式不得重新出現、分頁必須接 `render_bankroll_tab`、版本字串為 V18.3.8、`clv_apply_closing_odds` 與 T−30 鏈路必須仍在）。
+- 該檔 20 個測試全過（含 12 個 subtest）。
+- 全套 `python -m pytest tests`：92 passed、30 skipped、76 subtests passed、7 failed。7 個失敗全部是改動前已存在的 `tests/test_early_settlement.py::ScheduleIntegration`（測試以 AST 抽節點組裝，缺 `_v18_runner_ready` 等相依而 NameError），**與本次改動無關，改動前後失敗清單完全相同**。
+- 真實資料煙霧測試：以 repo 內 41 MB 帳本 `AppTest.from_file("FB-app.py")` 啟動，`exception` 與 `error` 皆為空，側邊欄版本顯示 `V18.3.8`，新分頁標題「🎲 蒙地卡羅本金模擬、證據覆蓋與讓球前向驗證」正常出現。
+
+### 部署與復原
+
+- 提交：`389c6da`，已推上 `tipsme98/FB-app` 的 `main`。Streamlit Community Cloud 監察 `main`，推送後自動重新部署，無需另設設定。
+- 驗收（用家自行確認）：開 https://fb-app-bal47e3apytjeacku5g86t.streamlit.app/ ，側邊欄應顯示 `V18.3.8`；分頁名稱應為「🎲 本金模擬與讓球驗證」；該頁不再有平均 CLV、分盤口 CLV、月度趨勢、最近 15 注、歷史核證；「數據庫即時線上預覽」下載的 Excel 不應再有 `CLV%` 及 `CLV_組別` 欄。
+- 需要回退時：`git revert 389c6da` 後推送即可，資料庫無需任何處理（本次無 schema 或資料改動）。
+
+### 對 egress 的實際影響（要如實記住）
+
+- 本次移除的是展示層，**不會令 egress 大幅回落**。超額的來源是每場自動下注／結算前的 84 MB 全表讀取（見同日上一節），仍然存在。
+- 因此免費額度要真正撐得住，仍需做上一節的階段 1（每場防重查詢改用五欄、結算窄讀、短 TTL 快取）與階段 2（核心 30 欄與 `Odds_History` 分層讀取）。這兩階段尚未開始，屬下一個任務。
+- 已確認的資料狀態（用家 2026-11-30 在 Supabase 執行唯讀查詢所得）：主表 4,776 列、4,737 列已結算、**0 列缺 `Odds_History`**，即約 39 張未結算且全部具備賽前快照，額度恢復後補結算不缺料。
+
+### 授權與操作方式（供下一位接手）
+
+- 本次以 GitHub 與 Supabase 連接器授權後操作：GitHub 用 `gh`／`git` 讀寫 `tipsme98/FB-app`；Supabase 只作查詢核對，未改任何資料。
+- 交接原則不變：不索取、不記錄 `DB_URL`、密碼或服務金鑰；需要查資料時由用家在 SQL Editor 執行唯讀 SQL，或使用已授權的連接器。
+
+## 2026-11-30｜Supabase Egress 超額、自動結算停擺與 CLV 不更新：診斷及兩層讀取方案（未改程式）
+
+處理帳戶：**perpcompfb1+1@protonmail.com**。本節只記錄研究與診斷，**沒有改動 `FB-app.py`、資料表、設定、排程或 Secrets，亦未部署**。現行版本仍為 V18.3.7。
+
+### 事故現象
+
+1. Supabase 通知組織 `tipsme98` 寬限期於 2026-11-23 結束、Fair Use 生效；Usage 摘要顯示 Egress **137.283 GB**（頁面標示上一個帳單週期；免費額度為未快取 5 GB ＋ 已快取 5 GB，分開計算）；11-29 單日 **19.768 GB**，其中 Shared Pooler 19.73 GB（99.8%）。11-30 00:36 收到「Service restrictions lifted」，即之前確實被限制；新週期已於 11-30 重新計數，按高峯 19.7 GB／日推算，數日內會再超額。
+2. 收到通知後自動結算停止：2026-11-30 匯出仍有 **42 張 `Open`**（11-28 七張、11-29 一張、11-30 三十四張；後者為當日未開賽，屬正常）。
+3. `CLV%` 在 4,780 張注單中 **全部空白（0 / 4,780）**，匯出涵蓋 10-05 至 11-30，即整段期間沒有成功寫入 CLV 證據。
+
+### 根因：不是上傳，是反覆全表下載
+
+寫入本身只寫有改動的列（`_v1512_save_sql_main` 以指紋只取 `changed_ids`，1176–1178 行），每日以百 KB 計。真正原因是多個路徑以 `pd.read_sql_table('football_bets')` **無欄位投影、無 WHERE** 讀整張表：
+
+| 位置 | 觸發 | 每次 |
+| --- | --- | ---: |
+| `load_db`（1426） | 每個新分頁／session | 84 MB |
+| `_v161_sql_read_bets`（1556） | 被各刷新點呼叫 | 84 MB |
+| `_v1824_read_clv_ledger_snapshot`（1563–1620） | 每場 CLV FILL；每次寫入後快照失效即重讀 | 84 MB |
+| `_v161_refresh_db_from_sql`（1657） | 9694 每場 FILL、10807 接手、11474 跟投寫入前 | 84 MB |
+| `_v16412_authoritative_bets`（10196 起） | 05:00 每日、每個時段結算（最多 8 次） | 84 MB |
+| `_v1645_sql_read_bet_duplicates`（1621） | 每場 BET 防重 | < 1 KB（唯一已優化） |
+
+以 2026-11-30 匯出實測：4,780 列 × 70 欄 = **84.2 MB** UTF-8 純文字，平均每列 17.6 KB。六個巨型 JSON 欄佔 82.6 MB —— `Bookmaker_Odds` 24.5、`HKJC_Extra_Odds` 19.2、`Odds_History` 13.4、`H2H_Records` 8.2、`Home/Away_Recent_Matches` 14.5、`Home/Away_League_Stats` 2.8 MB；**其餘 30 個核心欄合共只有 1.1 MB**。
+
+換算：5 GB ÷ 30 日 = 170 MB／日 ≈ **每日只夠 2 次全表讀取**；19.768 GB ÷ 84.2 MB ≈ **235 次／日**。即超標約 116 倍，任何單一功能開關都無法解決。
+
+### 因果鏈與界線
+
+自動下注／時段結算頻繁 → 每步整表下載 → 超出 5 GB → 寬限期後回 402 → 讀取回 `None`（不開批、不標記完成、不結算）、寫入失敗（收盤價與 CLV 寫不進） → 賽果停留 `Open`、`CLV%` 空白。**不是資料損壞，也不是防重邏輯出錯**；額度恢復後每日排程會按原設計補結。11-28、11-29 的 8 張漏結須按 ID 對賽果補結一次，不重送注單。
+
+### 方案：階段 0 / 1 / 2
+
+**階段 0（不改程式，即時止血）**：結算時段只保留 05:00；只開一個分頁、一部裝置（每次新分頁或重新整理都是一次 84 MB）；不要重複按「即時從雲端同步最新數據」；高賽日可暫時關閉 T−30 CLV 記錄器（代價：停止賽前自動下注，只餘 05:00 補錄及結算）。
+
+**階段 1（程式，低風險）**：
+
+1. 刪除 CLV 統計介面（分盤口 CLV 統計、賽果關係、月度趨勢、最近 15 注、歷史 CLV 核證、舊版價格差），保留 `Odds_History` 供模型使用。
+2. 每場 FILL 前的全表刷新改為本場五欄防重查詢（重用 `_v1645_sql_read_bet_duplicates`），80 MB → < 1 KB。
+3. 時段結算改為按賽日＋注單 ID 窄讀，只在確定寫入時讀目標列。
+4. 核心帳本加 60–120 秒 TTL 快取（以 `count(*)`／`max` 探測作鍵），寫入後主動失效。
+5. 逐一核對 10 秒／5 分鐘 fragment 只讀共享狀態檔，不觸碰 SQL 主表。
+
+**階段 2（結構，建議正式採用）**：分兩層讀取 —— A 層核心 30 欄（1.1 MB）供帳本、結算、防重、跟投、清單；B1 層 `Odds_History`（13.4 MB）只在模型學習時讀一次並快取；B2 層單場詳情（`Bookmaker_Odds`、`HKJC_Extra_Odds`、H2H、近期賽績、聯賽統計，約 80 KB／場）只在打開該場分析時讀。預期每月：開頁 0.66 GB、結算 0.30 GB、模型 0.80 GB、單場 0.07 GB，合計約 **1.8 GB／月**，即使每日匯出一次（2.5 GB）仍在 5 GB 內。
+
+### 為何不直接刪除整個 CLV
+
+1. **T−30 自動下注與 CLV 記錄器是同一個 fragment**（`v16_render_clv_recorder` → `_v18_clv_then_slot` → `_v16_clv_body`）；關掉記錄器，賽前自動下注亦停止。
+2. `Odds_History` 的收盤價同時供 V9／V10 模型學習，不只是 CLV。
+3. 刪統計頁不減流量，因為流量在讀取層。
+
+建議刪除範圍：CLV 統計、分盤口表、賽果關係、月度趨勢、最近 15 注、歷史 CLV 核證、舊版價格差、匯出中的 `CLV%`／`CLV_組別` 顯示；**保留**賽前快照寫入（`Odds_History`）、T−30 自動下注、模型所需收盤線。若確認連 T−30 也不再需要，可整個移除記錄器，屆時每日只餘 05:00 一次批次。
+
+### 平台比較（2026-11-30 查核）
+
+| 平台 | 免費額度 | 相容性 | 判斷 |
+| --- | --- | --- | --- |
+| Supabase | 5 GB 未快取 ＋ 5 GB 已快取；DB 500 MB | PostgreSQL，完全相容 | **建議保留**，兩層讀取後每月 1–2 GB |
+| Neon | 5 GB egress／project；另有 compute 小時上限，閒置 5 分鐘暫停 | PostgreSQL，改 `DB_URL` 即可 | 未解決 egress；5 分鐘 fragment 會長期喚醒運算 |
+| Turso（libSQL） | 5 GB 儲存、5 億列讀取、1,000 萬列寫入／月，不另計 egress | SQLite 方言 | 額度最合適（全表掃描 4,780 列 × 1,000 次只用 1%）；但要改寫快照探測、`LOCK TABLE`、`ON CONFLICT`、墓碑事務、RLS 檢查，估計 2–3 工作天＋全套測試 |
+| Cloudflare D1 | 5 GB、每日 500 萬列讀取、每日 10 萬列寫入 | SQLite，僅 HTTP API | 額度足夠但需重寫整個 DB 層，風險最高 |
+
+結論：先在 Supabase 做階段 2（可即時回退、無遷移風險）；日後賽量再升 3–5 倍才考慮 Turso。
+
+### 下一步與所需檔案
+
+1. 今日：時段只留 05:00、單一分頁；如情況許可暫停 T−30 記錄器。
+2. 確認刪除範圍：只刪 CLV 統計（保留自動下注），或連 T−30 記錄器一併刪除。
+3. 如要落實階段 1／2，需上傳 `fb_app_clv_cohorts.py`、`fb_app_profitable_rules.py`、`fb_app_handicap_audit.py`、`fb_app_historical_clv.py`、`audit_profitable_rules.py`、`requirements.txt` 及整個 `tests/`，以 2026-11-30 匯出作離線 fixture，先寫測試再改。
+4. 精確歸因：在 Supabase SQL Editor 執行 `FB-app_supabase_egress_probe.sql`（唯讀、伺服器端聚合），貼回 top 10；不要提供 `DB_URL`、密碼或 service key。
+
+### 驗收
+
+改動前後各取一個完整 24 小時、賽量相近的日子比較 Usage → Egress 每日 Shared Pooler 值；目標單日 < 150 MB（階段 2）或 < 500 MB（階段 1）。功能上要核對：05:00 補結、T−30 自動下注建檔、跟投寫入、同場防重。11-28／11-29 的 8 張漏結按 ID 補結一次。
+
 ## 2026-11-25｜V18.3.7 跟投表加 Initial_Line；候選門檻可靠度實測與實注建議
 
 本版兩件事：一、用家跟投的系統注單表在 `Selection` 之後新增 `Initial_Line` 欄；二、以同一份 11-25 匯出檔實測「歷史樣本／ROI／命中率」不同門檻的樣本外表現，回答「幾多才算可靠、可以用實注」。第二項純屬研究與建議，沒有改動任何實注閘門、注碼、設定或資料庫。
