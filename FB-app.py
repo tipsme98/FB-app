@@ -11472,11 +11472,21 @@ def v162_render_follow_tab():
         st.info("📭 目前沒有待結算注單。")
         return
 
-    with st.spinner("正在對照歷史候選規則（首次約 20–30 秒，之後同一版本即時顯示）..."):
-        _fdata = _follow_analysis(df_db)
-        _rule_map = _follow_rule_states(df_db, open_df, _fdata) if _fdata else {}
-    if not _fdata:
-        st.warning("規則重建暫時失敗；以下只顯示已凍結的規則證據，未把缺失當成「未入選」。")
+    # V18.5.0：看盤規則對照要重新讀取歷史賠率走勢 (冷啟動約 20–60 秒)，改為按需要才載入。
+    # 手機重開時先看到注單本身，需要研究數據時再開這個開關。
+    _v185_rules_on = st.toggle("🧠 顯示看盤規則對照（首次載入需較長時間，之後即時）",
+                               value=False, key='v185_follow_rules')
+    _fdata = None
+    _rule_map = {}
+    if _v185_rules_on:
+        with st.spinner("正在對照歷史候選規則（首次約 20–60 秒，之後同一版本即時顯示）..."):
+            _fdata = _follow_analysis(df_db)
+            _rule_map = _follow_rule_states(df_db, open_df, _fdata) if _fdata else {}
+        if not _fdata:
+            st.warning("規則重建暫時失敗；以下只顯示已凍結的規則證據，未把缺失當成「未入選」。")
+    else:
+        st.caption("看盤規則對照未載入：表格只顯示注單與已凍結的規則證據。"
+                   "需要歷史樣本、ROI、正反向研究數值時，開啟上方開關。")
 
     for (_tourn, _match, _md), _rows in sections:
         _md = _md[:10]

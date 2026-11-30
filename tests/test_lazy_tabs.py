@@ -166,6 +166,24 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(len(guard), 1)
         self.assertIn("_V185_TAB_LABELS[3]", guard[0])
 
+    def test_follow_rules_analysis_is_opt_in(self):
+        """跟投分頁的看盤規則對照預設不載入，避免每次重開都重讀歷史賠率。"""
+        fn = [n for n in ast.parse(SOURCE).body
+              if isinstance(n, ast.FunctionDef) and n.name == "v162_render_follow_tab"][0]
+        calls = [n for n in ast.walk(fn)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "_follow_analysis"]
+        self.assertEqual(len(calls), 1)
+        guards = [ast.unparse(n.test) for n in ast.walk(fn)
+                  if isinstance(n, ast.If) and "_v185_rules_on" in ast.unparse(n.test)]
+        self.assertTrue(guards)
+        toggle = [n for n in ast.walk(fn)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and n.func.attr == "toggle"]
+        self.assertTrue(toggle, "缺少控制開關")
+        kw = {k.arg: ast.unparse(k.value) for k in toggle[0].keywords}
+        self.assertEqual(kw.get("value"), "False")
+
     def test_release_bumped_to_18_5(self):
         match = re.search(r"FB_APP_RELEASE = 'V(\d+)\.(\d+)\.(\d+)'", SOURCE)
         self.assertIsNotNone(match)
