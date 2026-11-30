@@ -317,7 +317,9 @@ class RemovedSurface(unittest.TestCase):
         self.assertIn("render_bankroll_tab(st.session_state.df_db", source)
         self.assertIn("🎲 本金模擬與讓球驗證", source)
         self.assertNotIn("🎯 CLV 與本金模擬", source)
-        self.assertIn("FB_APP_RELEASE = 'V18.3.8'", source)
+        release = re.search(r"FB_APP_RELEASE = 'V(\d+)\.(\d+)\.(\d+)'", source)
+        self.assertIsNotNone(release)
+        self.assertGreaterEqual((int(release.group(1)), int(release.group(2))), (18, 4))
 
     def test_auto_bet_and_closing_evidence_are_still_present(self):
         source = APP.read_text()

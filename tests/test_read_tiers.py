@@ -111,7 +111,7 @@ def build_namespace():
         "get_hkt_now": lambda: pd.Timestamp("2026-11-30 12:00:00"),
     }
     exec(compile(ast.Module(body=nodes(
-        ["_V19_HEAVY_STORE", "_V19_FOLLOW_STORE", "_V19_WRITE_SEQ",
+        ["_V19_HEAVY_STORE", "_V19_FOLLOW_STORE", "_V19_WRITE_SEQ", "EMPTY_MD5",
          "_V19_HEAVY_COLS", "_V19_CORE_COLS", "_v19_quote", "_v19_read_frame",
          "_v19_oh_hashes", "_v19_merge_columns", "_v19_ensure", "_v19_heavy_all",
          "_v19_fill_from_cache", "_v19_hydrate_for_write"]), type_ignores=[]),
@@ -188,6 +188,21 @@ class ReadLayer(unittest.TestCase):
         self.ns["_V19_HEAVY_STORE"].clear()
         self.ns["_v19_heavy_all"](["Odds_History"])
         self.assertEqual(len(self.fake_pd.queries), count + 1)
+
+    def test_write_aborts_when_history_cannot_be_read(self):
+        """資料庫本來有賠率走勢、但讀取失敗 → 必須中止寫入，不可用空白覆蓋。"""
+        self.st.session_state["_v19_oh_hash"] = {"B1": hashlib.md5(b'["a"]').hexdigest()}
+        self.ns["_v163_sql_engine"] = lambda: None
+        frame = pd.DataFrame({"ID": ["B1"], "Status": ["Settled"], "Odds_History": [None]})
+        with self.assertRaises(RuntimeError):
+            self.ns["_v19_hydrate_for_write"](frame)
+
+    def test_write_allows_rows_that_were_empty_in_db(self):
+        self.st.session_state["_v19_oh_hash"] = {"B1": self.ns["EMPTY_MD5"]}
+        self.ns["_v163_sql_engine"] = lambda: None
+        frame = pd.DataFrame({"ID": ["B1"], "Status": ["Open"], "Odds_History": [None]})
+        out = self.ns["_v19_hydrate_for_write"](frame)
+        self.assertEqual(list(out["ID"]), ["B1"])
 
     def test_oh_hashes_map(self):
         rows = [("B1", "abc"), ("B2", "def")]

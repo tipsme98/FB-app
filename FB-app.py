@@ -1677,6 +1677,10 @@ def _v19_read_frame(columns, *, ids=None, match_ids=None, teams=None):
         return None
 
 
+# md5('')：資料庫本來就空白的 Odds_History（不需補回）
+EMPTY_MD5 = 'd41d8cd98f00b204e9800998ecf8427e'
+
+
 def _v19_oh_hashes():
     """每列 Odds_History 的 md5（伺服器端計算，約 150 KB）。用於指紋比對。"""
     try:
@@ -1777,16 +1781,32 @@ def _v19_fill_from_cache(frame, columns, *, ttl=3600):
 
 
 def _v19_hydrate_for_write(frame):
-    """寫入前補回將要寫入列的巨欄，避免以空白覆蓋正式庫的大型分析資料。"""
-    try:
-        if frame is None or frame.empty:
-            return frame
-        ids = frame['ID'].astype(str).tolist() if 'ID' in frame.columns else []
-        if not ids:
-            return frame
-        return _v19_ensure(frame, list(_V19_HEAVY_COLS), ids=ids)
-    except Exception:
+    """寫入前補回將要寫入列的巨欄，避免以空白覆蓋正式庫的大型分析資料。
+
+    補回後再做安全核對：資料庫本來有 Odds_History 內容、但補回後仍是空白，
+    代表讀取失敗 — 此時寧可中止寫入（丟出 RuntimeError，呼叫端顯示錯誤），
+    也不可以用空白覆蓋正式庫 82 MB 的分析資料。
+    """
+    if frame is None or frame.empty:
         return frame
+    ids = frame['ID'].astype(str).tolist() if 'ID' in frame.columns else []
+    if not ids:
+        return frame
+    out = _v19_ensure(frame, list(_V19_HEAVY_COLS), ids=ids)
+    try:
+        hashes = st.session_state.get('_v19_oh_hash') or {}
+        oh = out['Odds_History'] if 'Odds_History' in out.columns else pd.Series(index=out.index, dtype='object')
+        empty = oh.isna() | oh.astype(str).str.strip().isin(['', 'nan', 'None'])
+        unsafe = [rid for rid, is_empty in zip(out['ID'].astype(str).tolist(), empty.tolist())
+                  if is_empty and hashes.get(rid, EMPTY_MD5) not in ('', EMPTY_MD5)]
+        if unsafe:
+            raise RuntimeError('賠率走勢未能從資料庫讀回（' + '、'.join(unsafe[:3])
+                               + f' 等 {len(unsafe)} 張）；為免覆蓋分析資料，已中止寫入，請重試。')
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    return out
 
 
 def _v1824_read_clv_ledger_snapshot():
