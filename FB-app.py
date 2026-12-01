@@ -11854,6 +11854,32 @@ def v162_render_follow_tab():
                        "賽前自動下注或親手建檔的注單才會有數值。數值不是這張注單的賽果，"
                        "也不代表建議實注。")
 
+    # V18.7.2：市場層看盤規則參考 — 逐張注單沒有凍結證據時（例如日期模式補錄的
+    # 模擬注），仍然可以看目前生效的規則與其歷史表現。純讀取已算好的 hist，無額外計算。
+    if _v185_rules_on and _fdata:
+        _hist_all = _fdata.get('hist') or {}
+        _mk_lines = []
+        for _mk in ('讓球', '入球大小', '角球大小'):
+            _act = [(str(_k[1]), _v) for _k, _v in _hist_all.items()
+                    if isinstance(_k, tuple) and len(_k) == 2 and _k[0] == _mk
+                    and isinstance(_v, dict) and _v.get('active')]
+            _act.sort(key=lambda _t: -(_t[1].get('roi') or 0))
+            if not _act:
+                _mk_lines.append(f"**{_mk}**：目前沒有生效中的看盤規則")
+                continue
+            _top = '；'.join(f"{_nm}（樣本 {int(_v.get('n') or 0):,}、ROI "
+                             f"{(_v.get('roi') or 0):+.2%}、命中 {(_v.get('hit') or 0):.1%}）"
+                             for _nm, _v in _act[:3])
+            _more = f"，另有 {len(_act) - 3} 條" if len(_act) > 3 else ''
+            _mk_lines.append(f"**{_mk}**：{len(_act)} 條生效中 — {_top}{_more}")
+        with st.expander("📊 市場層看盤規則參考（目前生效中的規則，任何裝置可讀）", expanded=True):
+            if _mk_lines:
+                st.markdown('  \n'.join(_mk_lines))
+            else:
+                st.caption('暫無市場層規則統計。')
+            st.caption('此為各盤口現時生效規則的歷史表現，屬市場層參考，'
+                       '不是逐張注單的凍結證據，也不代表建議實注。')
+
     for (_tourn, _match, _md), _rows in sections:
         _md = _md[:10]
         _sys_stake = pd.to_numeric(_rows['System_Stake'], errors='coerce').fillna(0)
