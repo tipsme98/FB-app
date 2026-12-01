@@ -11838,6 +11838,21 @@ def v162_render_follow_tab():
     else:
         st.caption("看盤規則對照未載入：表格只顯示注單與已凍結的規則證據。"
                    "需要歷史樣本、ROI、正反向研究數值時，開啟上方開關。")
+    # V18.7.2：清楚交代「有幾張注單真的有規則證據」，避免手機見到一片「—」
+    # 時誤以為是顯示問題。
+    if _v185_rules_on and _rule_map:
+        _n_ev = sum(1 for _v in _rule_map.values() if _v.get('n'))
+        _n_all = len(_rule_map)
+        if _n_ev:
+            st.caption(f"看盤規則對照：{_n_all} 張待結算注單中 {_n_ev} 張有規則證據 "
+                       f"(歷史樣本／ROI／命中率／單位盈虧)；其餘 {_n_all - _n_ev} 張沒有開賽前"
+                       "賠率歷史可比對，數值以「—」表示。")
+        else:
+            st.caption(f"看盤規則對照：目前 {_n_all} 張待結算注單全部沒有規則證據。"
+                       "多數是「日期模式」補錄的模擬注 ($0)，這類注單是賽後才寫入，"
+                       "沒有開賽前的賠率歷史可比對規則，所以樣本／ROI／命中率留空；"
+                       "賽前自動下注或親手建檔的注單才會有數值。數值不是這張注單的賽果，"
+                       "也不代表建議實注。")
 
     for (_tourn, _match, _md), _rows in sections:
         _md = _md[:10]
