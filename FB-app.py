@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.0'
+FB_APP_RELEASE = 'V18.7.1'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -11211,9 +11211,10 @@ def _v16_clv_body():
             _nxt = (f" · 下一場 {_n0.get('home')} vs {_n0.get('away')} "
                     f"{datetime.fromtimestamp(_n0['match_time'], HKT).strftime('%H:%M')}")
         if _v162_viewer_view:
-            st.caption("🖥️ 主裝置模式已開啟：本分頁不是主裝置，背景賠率快照、開賽前自動下注"
-                       "及時段結算已停用 (只顯示狀態)。如需由本分頁執行，請在設定勾選"
-                       "「標記本分頁為主裝置」，或改用帶 runner=1 的書籤開啟。")
+            st.caption("🖥️ 主裝置模式已開啟：本分頁不是主裝置 (主裝置心跳新鮮)，背景賠率快照、"
+                       "開賽前自動下注及時段結算由主裝置執行 (本分頁只顯示狀態)。"
+                       "如連續 12 分鐘沒有主裝置心跳，本分頁會自動接手；"
+                       "亦可即時在設定勾選「標記本分頁為主裝置」，或改用帶 runner=1 的書籤開啟。")
         st.caption(f"🎯 V16.2 開賽前 CLV 記錄器運作中：今日 {len(matches)} 場 (馬會盤 {len(hkjc)})，"
                    f"未開賽 {len(upcoming)} 場{_nxt} · "
                    f"自動下注：{'開賽前 ' + str(lead) + ' 分鐘' if lead > 0 else '只快照不下注'} · "
@@ -11277,6 +11278,10 @@ def v16_render_clv_config():
                         key="v162_runner", on_change=_v1648_runner_changed)
             st.caption("勾選後請把含 `runner=1` 的網址加到書籤，只在主裝置使用。"
                        "普通網址開啟的新分頁不會成為主裝置。心跳見頁首。")
+            st.checkbox("🔁 心跳逾期自動接手（連續 12 分鐘沒有任何主裝置心跳時，"
+                        "本分頁自動接手背景工作）", value=True, key="v1871_autotake")
+            st.session_state[V1871_AUTO_TAKEOVER_KEY] = bool(
+                st.session_state.get("v1871_autotake", True))
             if st.session_state.get("_v1648_runner_url_error"):
                 st.warning("未能同步本分頁身分至網址；請先核對網址是否含 `runner=1` 再儲存書籤。")
 
@@ -11363,7 +11368,9 @@ def _v1648_render_runner_status():
     def tick():
         if _v162_is_runner():
             if _v162_hb_write():
-                st.caption(f"🖥️ 本分頁已標記為主裝置｜最後心跳：{get_hkt_now():%H:%M:%S}（香港）")
+                _claimed = st.session_state.get('_v1871_claimed_at') or ''
+                _how = f"｜自動接手於 {_claimed}" if _claimed else ''
+                st.caption(f"🖥️ 本分頁已標記為主裝置{_how}｜最後心跳：{get_hkt_now():%H:%M:%S}（香港）")
             else:
                 st.warning("本分頁已標記為主裝置，但無法更新心跳檔；其他分頁可能誤判離線。")
     if _v162_is_runner():
@@ -11380,12 +11387,49 @@ def _v162_hb_fresh(max_min=12):
     except Exception:
         return False
 
+V1871_AUTO_TAKEOVER_KEY = '_v1871_auto_takeover'
+V1871_AUTO_TAKEOVER_SEC = 12
+
+
+def _v1648_auto_takeover(grace_min=V1871_AUTO_TAKEOVER_SEC):
+    """V18.7.1：心跳逾期 (預設 12 分鐘) 時，本分頁自動接手成為主裝置。
+
+    V18.6 把背景工作嚴格限制在主裝置，但沒有任何分頁帶 `runner=1` 時，
+    自動下注／時段結算／CLV 快照會靜默停擺 (2026-12-01 15:00 泰國女足
+    vs 馬拉維女足因此未自動下注)。現在補回後備接手，但只限「沒有新鮮心跳」
+    的時刻，因此同一時間仍只有一個分頁做背景工作。
+    回傳 True = 本分頁剛剛接手。
+    """
+    try:
+        if st.session_state.get(V1871_AUTO_TAKEOVER_KEY) is False:
+            return False
+        if not _v162_runner_mode_on():
+            return False
+        if _v162_is_runner():
+            _v162_hb_write()
+            return False
+        if _v162_hb_fresh(grace_min):
+            return False
+        st.session_state[V1648_RUNNER_KEY] = True
+        try:
+            st.query_params['runner'] = '1'
+        except Exception:
+            pass
+        st.session_state['_v1871_claimed_at'] = get_hkt_now().strftime('%H:%M')
+        _v162_hb_write()
+        return True
+    except Exception:
+        return False
+
+
 def _v162_runner_gate():
     """V18.6：主裝置模式開啟、但本分頁不是主裝置 → 背景工作一律不執行。
     舊版在主裝置心跳逾 12 分鐘後容許任何分頁接手，結果手機分頁每次載入都要跑
     CLV 快照與時段結算 (每次多 15–20 秒，並可能重複寫入)。現在背景 CLV 快照、
     開賽前自動下注與時段結算都只在主裝置執行；如主裝置真的不在，可在需要接手
     的分頁勾選「標記本分頁為主裝置」(或使用帶 runner=1 的書籤)。
+    V18.7.1：心跳逾期 12 分鐘時 _v1648_auto_takeover() 會自動接手，
+    因此不會再出現「沒有任何分頁執行背景工作」的靜默停擺。
     手動操作 (用家親手按按鈕) 不受此限。"""
     try:
         return _v162_runner_mode_on() and not _v162_is_runner()
@@ -11397,7 +11441,8 @@ def _v162_can_automate():
     """V16.2：本分頁可否「自動」啟動/接手批次 (CLV 下注、每日結算、快照)。
     - 主裝置模式關閉 → True (沿用 V16.1 行為，任何分頁均可)；
     - 主裝置模式開啟 → 只有主裝置 True (V18.6：取消「心跳逾 12 分鐘即接手」，
-      背景工作嚴格只在主裝置執行)。
+      背景工作嚴格只在主裝置執行；V18.7.1 改由 _v1648_auto_takeover() 在心跳
+      逾期時把接班分頁正式標記為主裝置，因此不會停擺)。
     手動操作 (用家親手按按鈕) 不受此限 — 此函式只管「自動」觸發。"""
     if st.session_state.get('_v16410_bet_unconfirmed'):
         return False
@@ -11716,8 +11761,8 @@ def v162_render_follow_tab():
             elif _v162_hb_fresh():
                 st.info("👁️ **唯讀查看模式** — 主裝置在線中，本裝置不會啟動或接手任何自動批次。")
             else:
-                st.warning("⚠️ 最近 12 分鐘未收到主裝置心跳。本分頁未標記為主裝置，"
-                           "但原有後備規則允許活動分頁補位。請先檢查主分頁再決定是否手動接手。")
+                st.warning("⚠️ 最近 12 分鐘未收到主裝置心跳，本分頁將自動接手背景工作 "
+                           "(V18.7.1)，請保持本分頁開啟。")
     except Exception:
         pass
 
@@ -13397,6 +13442,10 @@ def render_dl_ml_analysis_section(df_settled):
 # ==========================================
 def main():
     _v1648_sync_runner()
+    # V18.7.1：沒有任何新鮮心跳 (12 分鐘) 時，本分頁自動接手成為主裝置，
+    # 避免自動下注／時段結算／CLV 快照靜默停擺。
+    if _v1648_auto_takeover():
+        st.toast("🖥️ 未偵測到主裝置心跳，本分頁已自動接手背景工作。", icon="🖥️")
     st.title("⚽ Actuarial and fund management system by Dr. EdwinPro")
     
     # V13.1：凍結主分頁列 (sticky tabs) — 捲動到最底時分頁永遠顯示在頁面頂部，方便快速切換
