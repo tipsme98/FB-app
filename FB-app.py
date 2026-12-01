@@ -11501,8 +11501,13 @@ def _follow_default_stake(bet_type):
 
 def _follow_analysis(df_db):
     """Session memo of the rule replay used by the follow tab (no writes)."""
+    # V18.7.0：重播只用已結算注單，指紋改以已結算列數／最後賽日／最後 ID 組成，
+    # 避免每寫入一張未結算注單就令快取失效而要重算 20 至 60 秒。
     try:
-        sig = (len(df_db), str(df_db['Date'].max()), str(df_db['ID'].iloc[-1]))
+        _st = df_db[df_db['Status'].astype(str).eq('Settled')]
+        sig = (len(_st),
+               str(_st['Match_Date'].astype(str).str[:10].max()),
+               str(_st['ID'].iloc[-1]) if len(_st) else '')
     except Exception:
         sig = (len(df_db), '', '')
     box = st.session_state.get('_follow_analysis_v1')
