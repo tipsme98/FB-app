@@ -29,6 +29,7 @@ _v162_hb_fresh = lambda: True
 _v161_refresh_db_from_sql = lambda: None
 _follow_analysis = lambda df: None
 _follow_default_stake = lambda bt: 200.0 if str(bt) == '讓球' else 100.0
+_follow_rule_line = lambda bt, sel, info: f"{bt}|{sel}|{info.get('status')}"
 _follow_rule_states = lambda *a, **k: {}
 def save_db(df, filename, table):
     assert filename == 'football_betting_db.csv' and table == 'football_bets'

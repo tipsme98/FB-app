@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.1'
+FB_APP_RELEASE = 'V18.7.2'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -11734,6 +11734,44 @@ def _follow_auto_width(label, values):
     return int(min(360, max(84, max([px(label), *cells]) + 34)))
 
 
+def _follow_rule_line(bet_type, selection, info):
+    """V18.7.2：把一張注單的看盤規則證據排成一行文字，手機窄螢幕可直接閱讀。
+
+    st.dataframe 在手機只有約 320px 寬，19 欄的看盤規則對照要橫向滑動才看到，
+    實際上等於看不到。這行文字不改動任何計算，只把已算好的數值以文字呈現。
+    """
+    def pct(v):
+        try:
+            return f"{float(v):+.2%}"
+        except Exception:
+            return '—'
+
+    def unit(v):
+        try:
+            return f"{float(v):+.2f} U"
+        except Exception:
+            return '—'
+
+    def num(v):
+        try:
+            return f"{int(float(v)):,}"
+        except Exception:
+            return '—'
+
+    head = ' · '.join(str(x) for x in (bet_type, selection) if str(x or '').strip())
+    main = [f"**{head}**" if head else '**注單**',
+            f"狀態 {info.get('status') or '—'}",
+            f"樣本 {num(info.get('n'))}",
+            f"ROI {pct(info.get('roi'))}",
+            f"命中 {pct(info.get('hit'))}",
+            f"單位盈虧 {unit(info.get('net'))}"]
+    extra = [f"反向 {unit(info.get('rv_net'))}",
+             f"反向ROI {pct(info.get('rv_roi'))}",
+             f"反向命中 {pct(info.get('rv_hit'))}",
+             f"規則 {info.get('rule') or '—'}"]
+    return '｜'.join(main) + '  \n' + '｜'.join(extra)
+
+
 FOLLOW_CANDIDATE_STYLE = 'background-color:#d9eee9;color:#163b38'
 
 
@@ -11827,6 +11865,7 @@ def v162_render_follow_tab():
             _display = _rows[_disp_cols].copy()
             (_labels, _ns, _rois, _hits, _states,
              _nets, _rvnets, _rvrois, _rvhits) = ([] for _ in range(9))
+            _lines = []
             for _record in _rows.to_dict('records'):
                 _info = _rule_map.get(str(_record.get('ID'))) or {}
                 if not _info:
@@ -11844,6 +11883,8 @@ def v162_render_follow_tab():
                 _rvnets.append(_info.get('rv_net'))
                 _rvrois.append(_info.get('rv_roi'))
                 _rvhits.append(_info.get('rv_hit'))
+                _lines.append(_follow_rule_line(_record.get('Bet_Type'),
+                                                _record.get('Selection'), _info))
             _display['看盤規則'] = _labels
             _display['歷史樣本'] = _ns
             _display['歷史 ROI'] = _rois
@@ -11877,6 +11918,11 @@ def v162_render_follow_tab():
             st.caption('狀態以注單建檔日前已結算的資料重播判定（模擬候選／移出·待重入／未入選），'
                        '已凍結的注單沿用建檔時證據。單位盈虧、反向單位盈虧、反向ROI 及反向命中率為'
                        '該注單對應看盤規則的歷史／反向研究數值，不是這張注單的賽果，也不代表建議實注。')
+            st.markdown("**📋 看盤規則對照（文字版，手機可直接閱讀）：**")
+            if _lines:
+                st.markdown('  \n\n'.join(_lines))
+            else:
+                st.caption('暫無看盤規則數據。')
             if _followed:
                 st.markdown(f"**你已跟投的注單 ({_followed} 注)：**")
                 st.dataframe(_rows[_usr_stake > 0][_disp_cols], use_container_width=True, hide_index=True)
