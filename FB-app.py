@@ -5,10 +5,12 @@ import json
 import base64
 import re
 import io
+import time
+import pickle
 import requests
 import itertools
 from copy import deepcopy
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 from fb_app_clv_cohorts import (
@@ -35,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.5.0'
+FB_APP_RELEASE = 'V18.6.0'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1212,7 +1214,9 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
             if not _sa_inspect(conn).has_table(table_name, schema='public'):
                 raise RuntimeError('主表不存在；請先核對 Supabase 備份，禁止用舊快照自動重建')
             # 先取同一張表的寫入鎖；逾時回滾，而不是在不同交易刪後再插。
-            conn.execute(text("SET LOCAL lock_timeout = '8s'"))
+            # V18.6：8s 在多個 session 同時寫入時會頻繁超時（曾令 BET 寫入被誤判失敗
+            # 並封鎖整個分頁）；放寬至 25s，寫入交易本身仍是短交易。
+            conn.execute(text("SET LOCAL lock_timeout = '25s'"))
             conn.execute(text('LOCK TABLE public."football_bets" IN SHARE ROW EXCLUSIVE MODE'))
             if not changed_ids and not deleted:
                 return True
@@ -1344,6 +1348,53 @@ def _v1512_merge_pending_on_load():
         return n
     except Exception:
         return 0
+
+def _v16410_unconfirmed_ids():
+    """V18.6：列出被封鎖的注單 ID (BET 寫入 / 結算兩類旗標)。"""
+    ids = []
+    for _k in ('_v16410_bet_unconfirmed', '_v16412_settle_unconfirmed'):
+        _v = st.session_state.get(_k) or []
+        if isinstance(_v, (str, int)):
+            _v = [_v]
+        try:
+            ids += [str(x) for x in _v]
+        except Exception:
+            continue
+    return list(dict.fromkeys(i for i in ids if i))
+
+
+def _v16410_read_sql_status(ids):
+    """V18.6：直接回查正式庫，回傳 {ID: Status}；無法核對時回傳 None (絕不猜測)。"""
+    ids = [str(i) for i in (ids or []) if str(i).strip()]
+    if not ids:
+        return {}
+    try:
+        from sqlalchemy import text, bindparam
+        engine = _v163_sql_engine()
+        if engine is None:
+            return None
+        stmt = text('SELECT "ID", "Status" FROM public."football_bets" WHERE "ID" IN :ids'
+                    ).bindparams(bindparam('ids', expanding=True))
+        out = {}
+        with engine.connect() as conn:
+            for i in range(0, len(ids), 500):
+                for rid, stt in conn.execute(stmt, {'ids': ids[i:i + 500]}):
+                    out[str(rid)] = str(stt or '')
+        return out
+    except Exception:
+        return None
+
+
+def _v16410_resolve_summary(found):
+    """V18.6：把回查結果整理成可讀結論 (不自動改動任何資料)。"""
+    bet_ids = [str(x) for x in (st.session_state.get('_v16410_bet_unconfirmed') or [])]
+    set_ids = [str(x) for x in (st.session_state.get('_v16412_settle_unconfirmed') or [])]
+    all_ids = _v16410_unconfirmed_ids()
+    present = [i for i in all_ids if i in (found or {})]
+    absent = [i for i in all_ids if i not in (found or {})]
+    return {'bet_ids': bet_ids, 'settle_ids': set_ids, 'present': present,
+            'absent': absent, 'found': found or {}}
+
 
 def save_db_github(df, repo, path, token):
     # SQL 為正式注單儲存時，不把注單資料（包括復原記錄）附帶發佈到 GitHub。
@@ -2203,7 +2254,7 @@ def verify_db_integrity(df):
     """V15.2 數據驗證：回傳 (問題清單, 統計)。df 為注單資料庫。"""
     issues = []
     stats = {'settled': 0, 'open': 0, 'label_bad': 0, 'profit_bad': 0, 'struct_bad': 0,
-             'rechecked': 0, 'dup_match': 0, 'no_tipsme_id': 0}
+             'rechecked': 0, 'dup_match': 0, 'no_tipsme_id': 0, 'void': 0}
     if df is None or df.empty or 'ID' not in df.columns:
         return issues, stats
     d = df.copy()
@@ -2216,6 +2267,10 @@ def verify_db_integrity(df):
         if status == 'Open':
             stats['open'] += 1
             issues.append(('open', f"{rid} {row.get('Match', '')} ({row.get('Tournament_Name', '')} {row.get('Match_Date', '')}) — 仍未結算，請於結算頁處理"))
+            continue
+        if status == 'Void':
+            # V18.6：賽事延期／待定作廢 — 本金退回、不計盈虧，屬正常狀態
+            stats['void'] = int(stats.get('void', 0)) + 1
             continue
         if status != 'Settled':
             stats['struct_bad'] += 1
@@ -4333,16 +4388,70 @@ def _v11_data_audit_sig(sig):
     return v11_data_audit_cached(_V11_AUDIT_HOLDER[sig])
 
 
-def v11_get_audit(df_db):
-    """V11 數據質素檢查 (簽名快取版)：結算 1 場後簽名不變 → 直接命中，賽前頁即時顯示"""
+# V18.6：容器層快取 (同一容器內所有 session 共用，並落盤供同一容器重載後重用)。
+# 舊版只有 st.cache_data + session 層 holder：新 session／容器冷啟動要重算整個
+# 數據質素檢查 (實測手機首次開啟賽前頁要 70 秒以上)。
+_V11_AUDIT_STORE = {}
+_V11_AUDIT_TTL = 3600
+_V11_AUDIT_DISK = os.path.join(gettempdir(), 'fb_app_v11_audit_cache.pkl')
+
+
+def _v11_audit_disk_load(sig):
+    try:
+        if not os.path.exists(_V11_AUDIT_DISK):
+            return None
+        with open(_V11_AUDIT_DISK, 'rb') as f:
+            blob = pickle.load(f)
+        if not isinstance(blob, dict) or blob.get('sig') != sig:
+            return None
+        if time.time() - float(blob.get('ts') or 0) > _V11_AUDIT_TTL:
+            return None
+        out = blob.get('df')
+        return out if isinstance(out, pd.DataFrame) else None
+    except Exception:
+        return None
+
+
+def _v11_audit_disk_save(sig, out):
+    try:
+        tmp = _V11_AUDIT_DISK + '.tmp'
+        with open(tmp, 'wb') as f:
+            pickle.dump({'sig': sig, 'ts': time.time(), 'df': out}, f, protocol=4)
+        os.replace(tmp, _V11_AUDIT_DISK)
+        return True
+    except Exception:
+        return False
+
+
+def v11_get_audit(df_db, allow_compute=True):
+    """V11 數據質素檢查 (容器層快取版)。
+    allow_compute=False：只查快取，沒有快取就回傳 None — 供賽前頁顯示提示用，
+    避免每次新 session 都要等完整檢查。"""
     try:
         df_s = df_db[df_db['Status'] == 'Settled'] if (df_db is not None and not df_db.empty) else df_db
     except Exception:
         df_s = df_db
     sig = f"{_v14_sig_of(df_s)}_t{0 if df_db is None or df_db.empty else int(len(df_db))}"
+    _now6 = time.time()
+    _hit = _V11_AUDIT_STORE.get(sig)
+    if _hit is not None and _now6 - _hit[0] < _V11_AUDIT_TTL:
+        return _hit[1]
+    _disk = _v11_audit_disk_load(sig)
+    if _disk is not None:
+        _V11_AUDIT_STORE[sig] = (_now6, _disk)
+        return _disk
+    if not allow_compute:
+        return None
     if sig not in _V11_AUDIT_HOLDER:
         _V11_AUDIT_HOLDER[sig] = df_db
-    return _v11_data_audit_sig(sig)
+    out = _v11_data_audit_sig(sig)
+    _V11_AUDIT_STORE[sig] = (_now6, out)
+    # 容器快取只保留最近一個簽名，避免無限增長
+    if len(_V11_AUDIT_STORE) > 4:
+        for _k in sorted(_V11_AUDIT_STORE, key=lambda k: _V11_AUDIT_STORE[k][0])[:-4]:
+            _V11_AUDIT_STORE.pop(_k, None)
+    _v11_audit_disk_save(sig, out)
+    return out
 
 
 @st.cache_data(max_entries=8)
@@ -6831,6 +6940,13 @@ def v11_clear_model_caches():
             f.clear()
         except Exception:
             pass
+    # V18.6：容器層／落盤的數據質素快取亦要失效，否則會顯示舊問題清單
+    try:
+        _V11_AUDIT_STORE.clear()
+        if os.path.exists(_V11_AUDIT_DISK):
+            os.unlink(_V11_AUDIT_DISK)
+    except Exception:
+        pass
 
 
 def _v11_commit_db(df_new, msg, undo_rows=None):
@@ -6854,7 +6970,7 @@ def _v11_commit_db(df_new, msg, undo_rows=None):
 def render_v11_data_quality():
     """V11 數據質素檢查面板 + 安全修正工具"""
     df_db = st.session_state.df_db
-    all_issues = v11_data_audit_cached(df_db)
+    all_issues = v11_get_audit(df_db)
     ign = v11_ignored_keys()
     issues = all_issues
     st.markdown("##### 🧹 數據質素檢查 (錯誤數據比虧損數據更傷害模型)")
@@ -9236,6 +9352,11 @@ def tipsme_fetch_day_results(date_str, timeout=25, *, require_complete=False, ki
     except Exception:
         return None, f'無法辨認日期：{date_str}'
     by_id = {}
+    # V18.6：Tipsme 賽果頁同時會列出「延遲」(matchStatus=9) 與「待定」(13) 的賽事
+    # (0-0、無半場比數)。舊版只收 matchStatus=8，這些賽事永遠不出現，相關未結算
+    # 注單因此無法在「賽果日期模式」看見，也無法結算。現分開收集，標示為無賽果，
+    # 交由用家以「作廢」處理，絕不當成 0-0 結算。
+    dead_by_id = {}
     dates = (d0, d1)
     if kickoff_window:
         start, end = kickoff_window
@@ -9275,7 +9396,11 @@ def tipsme_fetch_day_results(date_str, timeout=25, *, require_complete=False, ki
                 break
             for x in mr:
                 mid = x.get('matchId')
-                if str(x.get('matchStatus')) != '8':
+                _mst = str(x.get('matchStatus') or '')
+                if _mst != '8':
+                    # 延遲 / 待定：保留在清單中供用家看到並作廢相關注單
+                    if _mst in ('9', '13') and str(mid).isdigit() and int(mid):
+                        dead_by_id.setdefault(int(mid), x)
                     continue
                 if require_complete and (not str(mid).isdigit() or not int(mid)
                                          or not str(x.get('home') or '').strip()
@@ -9290,7 +9415,7 @@ def tipsme_fetch_day_results(date_str, timeout=25, *, require_complete=False, ki
         else:
             if require_complete:
                 return None, f'賽果未讀齊：{_d} 分頁超出 40 頁上限。'
-    if not by_id:
+    if not by_id and not dead_by_id:
         if require_complete:
             return [], f'{date_str} 賽果頁未列出已完場比賽。'
         return None, ('賽果頁讀取失敗 (可能被網站防護攔截或沒有數據)。'
@@ -9313,7 +9438,7 @@ def tipsme_fetch_day_results(date_str, timeout=25, *, require_complete=False, ki
         hc, ac = _tipsme_score_pair(x.get('corner'))
         matches.append({
             'round': 0, 'day': date_str, 'league': str(x.get('leagueName') or ''),
-            'hkjc_match_id': int(mid),
+            'hkjc_match_id': int(mid), 'tipsme_state': 'finished',
             'home': str(x.get('home') or '').strip(), 'away': str(x.get('away') or '').strip(),
             'match_time': _ts, 'finished': True,
             'home_goal': hg, 'away_goal': ag, 'home_half': hh, 'away_half': ah,
@@ -9321,15 +9446,40 @@ def tipsme_fetch_day_results(date_str, timeout=25, *, require_complete=False, ki
             'home_red': _int(x.get('homeRedCard')), 'away_red': _int(x.get('awayRedCard')),
             'home_yellow': _int(x.get('homeYellowCard')), 'away_yellow': _int(x.get('awayYellowCard')),
         })
+    # V18.6：延遲 / 待定賽事 — 無賽果，只作顯示及作廢用途 (finished=False，
+    # 不會進入自動結算佇列，比分一律留空，避免被當成 0-0 全輸/走盤)
+    _n_dead = 0
+    for mid, x in dead_by_id.items():
+        if mid in by_id:
+            continue
+        _ko = _tipsme_hkt_kickoff(x)
+        if _ko is None:
+            continue
+        matches.append({
+            'round': 0, 'day': date_str, 'league': str(x.get('leagueName') or ''),
+            'hkjc_match_id': int(mid),
+            'tipsme_state': ('delayed' if str(x.get('matchStatus')) == '9' else 'tbd'),
+            'home': str(x.get('home') or '').strip(), 'away': str(x.get('away') or '').strip(),
+            'match_time': int(_ko.replace(tzinfo=HKT).timestamp()), 'finished': False,
+            'home_goal': None, 'away_goal': None, 'home_half': None, 'away_half': None,
+            'home_corner': None, 'away_corner': None,
+            'home_red': None, 'away_red': None, 'home_yellow': None, 'away_yellow': None,
+        })
+        _n_dead += 1
     # 只保留日曆日 D 00:00–23:59 (香港時間) 開賽的比賽
     t_lo = int(d0.replace(tzinfo=HKT).timestamp())
     t_hi = t_lo + 24 * 3600 - 1
     matches = [m for m in matches if t_lo <= (m.get('match_time') or 0) <= t_hi]
     matches.sort(key=lambda r: r.get('match_time') or 0)
+    _n_fin = sum(1 for m in matches if m.get('finished'))
+    _n_dead = sum(1 for m in matches if not m.get('finished'))
     if not matches:
         return ([] if require_complete else None), f'{date_str} 沒有已完場比賽。'
-    return matches, (f'已讀取 {date_str} 全日賽果：{len(matches)} 場已完場比賽 (全部聯賽；'
-                     f'Tipsme 賽果日期為滾動窗口，已自動合併相鄰兩天並以馬會 ID 去重)')
+    _msg = (f'已讀取 {date_str} 全日賽果：{_n_fin} 場已完場比賽 (全部聯賽；'
+            f'Tipsme 賽果日期為滾動窗口，已自動合併相鄰兩天並以馬會 ID 去重)')
+    if _n_dead:
+        _msg += f'；另有 {_n_dead} 場延期／待定 (Tipsme 無賽果，相關注單可作廢)'
+    return matches, _msg
 
 
 # =============================================================================
@@ -9377,6 +9527,55 @@ def _v15_mlabel(m):
     if r > 0:
         return f"第{r}輪"
     return str((m or {}).get('day') or (m or {}).get('date') or '') or '本場'
+
+V15_VOID_LABEL = '⏸ 賽事延期作廢 (退回本金)'
+
+
+def v15_void_match_bets(df_db, hkjc_mid, home=None, away=None, day=None):
+    """V18.6：Tipsme 標示「延遲 (9)／待定 (13)」的賽事永遠不會有賽果，
+    相關未結算注單需要人手作廢。Void 不屬 Open (不再等賽果)，亦不屬 Settled
+    (不計入勝率、盈虧、CLV 及模型訓練)，本金視作退回 → 不污染統計。
+    回傳 (新 df, 已作廢的注單 df)；找不到時第二項為 None。"""
+    if df_db is None or df_db.empty:
+        return df_db, None
+    try:
+        open_df = df_db[df_db['Status'].astype(str) == 'Open']
+    except Exception:
+        return df_db, None
+    if open_df.empty:
+        return df_db, None
+    rows = open_df.iloc[0:0]
+    _mid = str(hkjc_mid or '').strip()
+    if _mid and 'Tipsme_Match_ID' in open_df.columns:
+        def _nid(v):
+            _s = str(v).strip()
+            return str(int(float(_s))) if re.fullmatch(r'\d+(\.0+)?', _s) else _s
+        rows = open_df[open_df['Tipsme_Match_ID'].map(_nid) == _mid]
+    if rows.empty and home and away:
+        _nm = lambda s: v11_clean_name(str(s or ''))
+        _cand = open_df[(open_df['Home_Team'].map(_nm) == _nm(home)) &
+                        (open_df['Away_Team'].map(_nm) == _nm(away))]
+        if day is not None and not _cand.empty:
+            try:
+                _cand = _cand[v10_md_series(_cand).astype(str) == str(day)]
+            except Exception:
+                pass
+        rows = _cand
+    if rows.empty:
+        return df_db, None
+    d = df_db.copy()
+    idx = rows.index
+    d.loc[idx, 'Status'] = 'Void'
+    d.loc[idx, 'Result_Label'] = V15_VOID_LABEL
+    for _c in ('System_Profit', 'User_Profit', 'Unit_Profit'):
+        if _c in d.columns:
+            d.loc[idx, _c] = 0
+    if 'System_Payout' in d.columns and 'System_Stake' in d.columns:
+        d.loc[idx, 'System_Payout'] = d.loc[idx, 'System_Stake']
+    if 'User_Payout' in d.columns and 'User_Stake' in d.columns:
+        d.loc[idx, 'User_Payout'] = d.loc[idx, 'User_Stake']
+    return d, d.loc[idx]
+
 
 def _v15_build_queue_date(sched, df_db, rdate, t0='00:00', t1='23:59'):
     """V15.10 賽果日期模式：按 日期+時段 過濾比賽並做重複檢查 (與輪次模式同一套
@@ -10969,7 +11168,8 @@ def _v16_clv_body():
     df_db = st.session_state.get('df_db')
     if df_db is None:
         return
-    _v162_viewer_view = _v162_runner_mode_on() and not _v162_is_runner() and _v162_hb_fresh()
+    # V18.6：主裝置模式開啟時，非主裝置分頁完全不跑快照／自動下注 (只顯示狀態)
+    _v162_viewer_view = _v162_runner_gate()
     # (a) 開賽前賠率快照 — 例外不外洩 (背景檢查絕不令程式崩潰)
     if not _v162_viewer_view and not (st.session_state.get('v15_auto') or {}).get('active'):
         try:
@@ -11009,6 +11209,10 @@ def _v16_clv_body():
             _n0 = upcoming[0]
             _nxt = (f" · 下一場 {_n0.get('home')} vs {_n0.get('away')} "
                     f"{datetime.fromtimestamp(_n0['match_time'], HKT).strftime('%H:%M')}")
+        if _v162_viewer_view:
+            st.caption("🖥️ 主裝置模式已開啟：本分頁不是主裝置，背景賠率快照、開賽前自動下注"
+                       "及時段結算已停用 (只顯示狀態)。如需由本分頁執行，請在設定勾選"
+                       "「標記本分頁為主裝置」，或改用帶 runner=1 的書籤開啟。")
         st.caption(f"🎯 V16.2 開賽前 CLV 記錄器運作中：今日 {len(matches)} 場 (馬會盤 {len(hkjc)})，"
                    f"未開賽 {len(upcoming)} 場{_nxt} · "
                    f"自動下注：{'開賽前 ' + str(lead) + ' 分鐘' if lead > 0 else '只快照不下注'} · "
@@ -11030,6 +11234,9 @@ def v16_render_clv_recorder():
 
 def _v18_clv_then_slot():
     _v16_clv_body()  # Prioritize the existing CLV snapshots and pre-match recording.
+    # V18.6：時段結算只在主裝置執行；非主裝置分頁連排程查詢也不做 (省 10 秒以上)
+    if _v162_runner_gate():
+        return
     try:
         if _v18_runner_ready(st.session_state.get('df_db')) and _v18_try_slot():
             st.rerun()
@@ -11172,22 +11379,33 @@ def _v162_hb_fresh(max_min=12):
     except Exception:
         return False
 
+def _v162_runner_gate():
+    """V18.6：主裝置模式開啟、但本分頁不是主裝置 → 背景工作一律不執行。
+    舊版在主裝置心跳逾 12 分鐘後容許任何分頁接手，結果手機分頁每次載入都要跑
+    CLV 快照與時段結算 (每次多 15–20 秒，並可能重複寫入)。現在背景 CLV 快照、
+    開賽前自動下注與時段結算都只在主裝置執行；如主裝置真的不在，可在需要接手
+    的分頁勾選「標記本分頁為主裝置」(或使用帶 runner=1 的書籤)。
+    手動操作 (用家親手按按鈕) 不受此限。"""
+    try:
+        return _v162_runner_mode_on() and not _v162_is_runner()
+    except Exception:
+        return False
+
+
 def _v162_can_automate():
     """V16.2：本分頁可否「自動」啟動/接手批次 (CLV 下注、每日結算、快照)。
     - 主裝置模式關閉 → True (沿用 V16.1 行為，任何分頁均可)；
-    - 主裝置模式開啟 → 只有主裝置 True；唯讀分頁只有當主裝置離線
-      (心跳逾 12 分鐘) 時才 True (安全網：維持每日結算運作)。
+    - 主裝置模式開啟 → 只有主裝置 True (V18.6：取消「心跳逾 12 分鐘即接手」，
+      背景工作嚴格只在主裝置執行)。
     手動操作 (用家親手按按鈕) 不受此限 — 此函式只管「自動」觸發。"""
     if st.session_state.get('_v16410_bet_unconfirmed'):
         return False
     try:
         if not _v162_runner_mode_on():
             return True
-        if _v162_is_runner():
-            return True
-        return not _v162_hb_fresh()
+        return _v162_is_runner()
     except Exception:
-        return True
+        return False
 
 def _v162_excl_user_bets(df):
     """V16.2：從訓練/分析數據剔除「用家跟投」注單 (不供系統學習及分析)。
@@ -11881,10 +12099,17 @@ def render_tipsme_fill_section(opts_tournaments, opts_teams, df_db):
                                                 tipsme_id=r.get('hkjc_match_id'))
                 # V14.6：三種記錄狀態都明確顯示，不再以「空白」代表未記錄
                 _settled_all = False
+                _has_open = False
                 if _rec is not None and not _rec.empty:
                     _sts = set(_rec['Status'].astype(str))
-                    _settled_all = bool(_sts and _sts.issubset({'Settled'}))
-                    _st_badge = '✅ **賽果已結算**' if _settled_all else '📝 已記錄 · 待結算'
+                    _has_open = 'Open' in _sts
+                    # V18.6：Void (賽事延期作廢) 亦屬「毋須跟進」
+                    _settled_all = bool(_sts and _sts.issubset({'Settled', 'Void'}))
+                    if _settled_all:
+                        _st_badge = ('⏸ **已作廢 (延期)**' if _sts == {'Void'}
+                                     else '✅ **賽果已結算**')
+                    else:
+                        _st_badge = '📝 已記錄 · 待結算'
                 elif r['finished']:
                     # 已完場但資料庫未有記錄 — 最需要跟進的一種，橙色突出顯示
                     _st_badge = "<span style='color:#b45309'>⚠️ **未記錄**</span>"
@@ -11901,11 +12126,33 @@ def render_tipsme_fill_section(opts_tournaments, opts_teams, df_db):
                     else:
                         _line = f"**{r['home']} vs {r['away']}** · {_ko} · {_res}"
                         c_m.markdown(_line)
+                elif str(r.get('tipsme_state') or '') in ('delayed', 'tbd'):
+                    _v6_lbl = '延遲' if r.get('tipsme_state') == 'delayed' else '待定'
+                    _line = (f"<span style='color:#b45309'>⏸ **{r['home']} vs {r['away']}** · {_ko} · "
+                             f"賽事{_v6_lbl} (Tipsme 無賽果，不會自動結算)</span>")
+                    c_m.markdown(_line, unsafe_allow_html=True)
                 else:
                     _line = f"🕒 **{r['home']} vs {r['away']}** · {_ko} · 未開賽"
                     c_m.markdown(_line)
                 c_s.markdown(_st_badge, unsafe_allow_html=True)
-                if r.get('hkjc_match_id'):
+                _v6_void = str(r.get('tipsme_state') or '') in ('delayed', 'tbd')
+                if _v6_void:
+                    # V18.6：延期／待定賽事 — 只提供「作廢」，不提供「填充」（避免重複下注）
+                    if _has_open and r.get('hkjc_match_id'):
+                        if c_b.button("作廢注單", key=f"sched_void_{r['hkjc_match_id']}",
+                                      use_container_width=True):
+                            _nd6, _vr6 = v15_void_match_bets(df_db, r.get('hkjc_match_id'),
+                                                             r.get('home'), r.get('away'), _st_dt)
+                            if _vr6 is None or _vr6.empty:
+                                st.warning("找不到此場的未結算注單；請於結算頁核對。")
+                            else:
+                                _v11_commit_db(_nd6, f"⏸ 已作廢 {len(_vr6)} 張注單 "
+                                                     f"(賽事{('延遲' if r.get('tipsme_state') == 'delayed' else '待定')}，退回本金)")
+                    elif _has_open:
+                        c_b.caption("待作廢")
+                    else:
+                        c_b.caption("無待結算")
+                elif r.get('hkjc_match_id'):
                     if c_b.button("填充此場", key=f"sched_fill_{r['hkjc_match_id']}", use_container_width=True):
                         # V14.4：先檢查資料庫是否已有此比賽記錄，避免重複記錄
                         _dup_dt = None
@@ -13137,9 +13384,47 @@ def main():
     has_gh = _has_secret("GITHUB_TOKEN") and _has_secret("GITHUB_REPO")
     
     st.sidebar.subheader("☁️ 數據同步狀態看板")
-    if st.session_state.get('_v16410_bet_unconfirmed'):
+    if (_v16410_unconfirmed_ids()
+            and (st.session_state.get('_v16410_bet_unconfirmed')
+                 or st.session_state.get('_v16412_settle_unconfirmed'))):
         st.sidebar.error("本分頁有未獲主儲存確認的 BET，已暫停自動化及注單寫入。"
                          "保持本頁並下載報表，先按注單 ID 核對正式庫；勿重送或按合併同步。")
+        # V18.6：提供「核對正式庫 → 依結果解除封鎖」，避免整個 session 永久卡死
+        _v6_ids = _v16410_unconfirmed_ids()
+        with st.sidebar.expander("🔍 核對正式庫並解除封鎖 (V18.6)"):
+            st.caption("先回查正式庫中這批注單是否存在，再決定是否解除。"
+                       "「正式庫已有」= 當時其實已寫入，毋須重送；"
+                       "「正式庫未見」= 從未寫入，可重新輸入同一批注單。")
+            st.code("、".join(_v6_ids[:20]) + (" 等共 %d 張" % len(_v6_ids) if len(_v6_ids) > 20 else ""),
+                    language=None)
+            if st.button("🔍 核對正式庫", key="v16410_verify_btn", use_container_width=True):
+                _v6_found = _v16410_read_sql_status(_v6_ids)
+                if _v6_found is None:
+                    st.session_state.pop('_v16410_check', None)
+                    st.warning("無法讀取正式庫；請確認 DB 連線後再試。未作任何改動。")
+                else:
+                    st.session_state['_v16410_check'] = _v6_found
+                    st.rerun()
+            _v6_chk = st.session_state.get('_v16410_check')
+            if _v6_chk is not None:
+                _v6_sum = _v16410_resolve_summary(_v6_chk)
+                _v6_present, _v6_absent = _v6_sum['present'], _v6_sum['absent']
+                st.write(f"正式庫已有 {len(_v6_present)} 張；正式庫未見 {len(_v6_absent)} 張。")
+                if _v6_present:
+                    st.caption("已有：" + "、".join(
+                        f"{i}({_v6_sum['found'].get(i) or '—'})" for i in _v6_present[:8]))
+                if _v6_absent:
+                    st.caption("未見：" + "、".join(_v6_absent[:8]))
+                if st.button("✅ 依核對結果解除封鎖", key="v16410_clear_btn",
+                             use_container_width=True, type="primary"):
+                    st.session_state.pop('_v16410_bet_unconfirmed', None)
+                    st.session_state.pop('_v16412_settle_unconfirmed', None)
+                    st.session_state.pop('_v16410_check', None)
+                    st.session_state['_v16410_resolved'] = get_hkt_now().strftime('%Y-%m-%d %H:%M:%S')
+                    st.toast("已解除封鎖：自動化及注單寫入恢復。", icon="✅")
+                    st.rerun()
+    if st.session_state.get('_v16410_resolved'):
+        st.sidebar.caption(f"本分頁上次解除封鎖：{st.session_state['_v16410_resolved']} (香港時間)")
     if has_sql:
         st.sidebar.info("已設定 PostgreSQL/SQL；不代表當刻讀寫成功。")
         _sql_seen = st.session_state.get('_fb_main_load_verified')
@@ -13466,7 +13751,12 @@ def main():
 
         if sys_bankroll <= 0: st.warning("⚠ 目前系統可用資金不足！無法精確計算建議注碼。請先至側邊欄存入本金。")
         try:
-            _iss = v11_issues_active(v11_get_audit(st.session_state.df_db))
+            # V18.6：只讀容器快取，沒有快取就不在賽前頁重算 (改用一句提示)
+            _iss = v11_issues_active(v11_get_audit(st.session_state.df_db, allow_compute=False))
+            if _iss is None:
+                st.caption("🧹 數據質素檢查：本容器暫無快取，會在你開啟「🤖 全局模型 → 🧹 V11 數據質素檢查」時計算，"
+                           "結果會快取 1 小時供所有分頁及裝置重用。")
+                _iss = pd.DataFrame()
             _nh = int((_iss['嚴重程度'] == '🔴 高').sum()) if not _iss.empty else 0
             if _nh:
                 st.warning(f"🧹 數據質素檢查發現 {_nh} 項嚴重問題 (重複注單、賽事標籤錯誤、排名未填、結算不符等)，會令模型學錯。請到「🤖 全局模型 → 🧹 V11 數據質素檢查」修正，或核實數據正確後勾選「✅ 確認無誤」。")
@@ -14440,7 +14730,10 @@ def main():
                                 ]
                                 _a15['active'] = False
                                 _a15.pop('prepared', None)
-                                _v15_log(_a15, "BET 未獲主儲存確認，已停止本批次；保留本頁並匯出報表，先核對正式庫，勿重送。", 'err')
+                                # V18.6：把 SQL 實際錯誤一併寫入狀態檔，方便日後診斷
+                                _v6_err = str(st.session_state.get('_v163_sql_err') or '').strip()
+                                _v15_log(_a15, "BET 未獲主儲存確認，已停止本批次；保留本頁並匯出報表，先核對正式庫，勿重送。"
+                                               + (f" 原因：{_v6_err[:180]}" if _v6_err else ""), 'err')
                                 _v15_save_remote(_a15)
                                 st.rerun()
                             _a15['bets'] = _a15.get('bets', 0) + len(new_records)
