@@ -28,6 +28,7 @@ _v162_is_runner = lambda: False
 _v162_hb_fresh = lambda: True
 _v161_refresh_db_from_sql = lambda: None
 _follow_analysis = lambda df: None
+_follow_default_stake = lambda bt: 200.0 if str(bt) == '讓球' else 100.0
 _follow_rule_states = lambda *a, **k: {}
 def save_db(df, filename, table):
     assert filename == 'football_betting_db.csv' and table == 'football_bets'
@@ -186,7 +187,7 @@ class FollowNewestFirst(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertTrue(any("請先勾選注項" in notice.value for notice in at.warning))
         at.checkbox(key="v162_ck_0_B202611212200000").set_value(True)
-        at.number_input(key="v162_stk_0_B202611212200000").set_value(50.0)
+        at.number_input(key="v187_stk_0_B202611212200000").set_value(50.0)
         at.button(key="v162_go_2026-11-21_現在跟投").click().run()
         labels = self.assert_order(at, "現在跟投", "先前較新")
         self.assertIn("用家已跟投 1 注", labels[0])

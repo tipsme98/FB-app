@@ -167,7 +167,8 @@ class StructureTests(unittest.TestCase):
         self.assertIn("_V185_TAB_LABELS[3]", guard[0])
 
     def test_follow_rules_analysis_is_opt_in(self):
-        """跟投分頁的看盤規則對照預設不載入，避免每次重開都重讀歷史賠率。"""
+        """跟投分頁的看盤規則對照由開關控制；V18.7.0 起預設開啟（用家要求），
+        並以容器層及磁碟快取避免每次重開都重算。"""
         fn = [n for n in ast.parse(SOURCE).body
               if isinstance(n, ast.FunctionDef) and n.name == "v162_render_follow_tab"][0]
         calls = [n for n in ast.walk(fn)
@@ -182,7 +183,7 @@ class StructureTests(unittest.TestCase):
                   and n.func.attr == "toggle"]
         self.assertTrue(toggle, "缺少控制開關")
         kw = {k.arg: ast.unparse(k.value) for k in toggle[0].keywords}
-        self.assertEqual(kw.get("value"), "False")
+        self.assertEqual(kw.get("value"), "True")
 
     def test_release_bumped_to_18_5(self):
         match = re.search(r"FB_APP_RELEASE = 'V(\d+)\.(\d+)\.(\d+)'", SOURCE)

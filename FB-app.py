@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.6.0'
+FB_APP_RELEASE = 'V18.7.0'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1309,6 +1309,7 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
         _V19_WRITE_SEQ[0] += 1
         _V19_HEAVY_STORE.clear()
         _V19_FOLLOW_STORE.clear()
+        _v19_follow_disk_clear()
         return True
     except Exception as e:
         st.error(f"SQL 資料庫儲存失敗: {e}")
@@ -11461,6 +11462,43 @@ def _v162_follow_match_sections(open_df):
     return [(key, rows) for _, key, rows in ranked]
 
 
+_V19_FOLLOW_DISK = os.path.join(gettempdir(), 'fb_app_v19_follow_cache.pkl')
+_V19_FOLLOW_TTL = 1800
+
+
+def _v19_follow_disk_load(sig):
+    """V18.7.0：容器重啟後仍可重用上一次的看盤規則重播結果 (同一份數據指紋、30 分鐘內)。"""
+    try:
+        with open(_V19_FOLLOW_DISK, 'rb') as f:
+            blob = pickle.load(f)
+        if isinstance(blob, dict) and blob.get('sig') == sig \
+                and (time.time() - float(blob.get('ts') or 0)) < _V19_FOLLOW_TTL:
+            return blob.get('data')
+    except Exception:
+        pass
+    return None
+
+
+def _v19_follow_disk_save(sig, data):
+    try:
+        with open(_V19_FOLLOW_DISK, 'wb') as f:
+            pickle.dump({'sig': sig, 'ts': time.time(), 'data': data}, f)
+    except Exception:
+        pass
+
+
+def _v19_follow_disk_clear():
+    try:
+        os.remove(_V19_FOLLOW_DISK)
+    except Exception:
+        pass
+
+
+def _follow_default_stake(bet_type):
+    """V18.7.0：跟投注碼預設值 — 讓球 200（馬會最低注碼），入球大小／角球大小 100。"""
+    return 200.0 if str(bet_type or '').strip() == '讓球' else 100.0
+
+
 def _follow_analysis(df_db):
     """Session memo of the rule replay used by the follow tab (no writes)."""
     try:
@@ -11473,6 +11511,12 @@ def _follow_analysis(df_db):
     # V19：容器層共用（同一程序內其他 session／手機重開不必重算重讀）
     _now_ts = get_hkt_now().timestamp()
     _shared = _V19_FOLLOW_STORE.get(sig)
+    if not (_shared and (_now_ts - _shared.get('ts', 0)) < 1800):
+        # V18.7.0：容器重啟／重新部署後，先試磁碟快取，避免手機重開再等 20 至 60 秒
+        _disk_data = _v19_follow_disk_load(sig)
+        if _disk_data is not None:
+            _shared = {'data': _disk_data, 'ts': _now_ts}
+            _V19_FOLLOW_STORE[sig] = _shared
     if _shared and (_now_ts - _shared.get('ts', 0)) < 1800:
         st.session_state['_follow_analysis_v1'] = {'sig': sig, 'data': _shared.get('data')}
         return _shared.get('data')
@@ -11495,6 +11539,7 @@ def _follow_analysis(df_db):
                    if (_now_ts - v.get('ts', 0)) >= 1800]:
             _V19_FOLLOW_STORE.pop(_k, None)
         _V19_FOLLOW_STORE[sig] = {'data': data, 'ts': _now_ts}
+        _v19_follow_disk_save(sig, data)
     return data
 
 
@@ -11692,8 +11737,8 @@ def v162_render_follow_tab():
 
     # V18.5.0：看盤規則對照要重新讀取歷史賠率走勢 (冷啟動約 20–60 秒)，改為按需要才載入。
     # 手機重開時先看到注單本身，需要研究數據時再開這個開關。
-    _v185_rules_on = st.toggle("🧠 顯示看盤規則對照（首次載入需較長時間，之後即時）",
-                               value=False, key='v185_follow_rules')
+    _v185_rules_on = st.toggle("🧠 顯示看盤規則對照（預設開啟；首次約 20 至 60 秒，之後用容器快取即時顯示）",
+                               value=True, key='v187_follow_rules')
     _fdata = None
     _rule_map = {}
     if _v185_rules_on:
@@ -11801,7 +11846,8 @@ def v162_render_follow_tab():
                 _ck = _cc1.checkbox(f"{_bt} · {_sel} @{_odds}" + (f" (線 {_line})" if _line not in (None, '') else ''),
                                      key=f"v162_ck_{_i}_{_bid}", value=False)
                 _stk = _cc2.number_input("你的注碼 ($)", min_value=0.0, max_value=1000000.0,
-                                         value=100.0, step=10.0, key=f"v162_stk_{_i}_{_bid}")
+                                         value=_follow_default_stake(_bt), step=10.0,
+                                         key=f"v187_stk_{_i}_{_bid}")
                 if _ck and float(_stk or 0) > 0:
                     _picks.append((_bid, float(_stk)))
             if st.button("✅ 寫入用家跟投注單", key=f"v162_go_{_md}_{_match}", use_container_width=True):
