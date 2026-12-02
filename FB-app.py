@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.2'
+FB_APP_RELEASE = 'V18.7.3'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1397,6 +1397,108 @@ def _v16410_resolve_summary(found):
             'absent': absent, 'found': found or {}}
 
 
+V1873_RELEASE_GAP_SEC = 45
+
+
+def _v1873_oh_hashes_for(ids):
+    """V18.7.3：只算指定注單的 Odds_History md5 (數十列，約 1 KB)。失敗回 None。"""
+    ids = [str(i) for i in (ids or []) if str(i).strip()]
+    if not ids:
+        return {}
+    try:
+        from sqlalchemy import text, bindparam
+        engine = _v163_sql_engine()
+        if engine is None:
+            return None
+        stmt = text('SELECT "ID", md5(COALESCE("Odds_History"::text, \'\')) '
+                    'FROM public."football_bets" WHERE "ID" IN :ids'
+                    ).bindparams(bindparam('ids', expanding=True))
+        out = {}
+        with engine.connect() as conn:
+            for i in range(0, len(ids), 500):
+                for rid, h in conn.execute(stmt, {'ids': ids[i:i + 500]}):
+                    out[str(rid)] = str(h)
+        return out
+    except Exception:
+        return None
+
+
+def _v1873_auto_release(force=False):
+    """V18.7.3：自動核對正式庫並解除「未獲主儲存確認」封鎖，毋須用家在場。
+
+    背景：主裝置分頁長開，用家主要用手機，不能每次回到電腦按「核對正式庫」。
+    封鎖旗標只是 session 內的安全閥；是否真的有數據風險，查一次正式庫就知道，
+    所以改由程式自己查，並只在「查得到」時才解除 (查不到維持封鎖，45 秒後再試)。
+
+    處理規則 (全部只針對旗標內的注單 ID，不碰其他列)：
+    - 正式庫已有且為 Settled / 已寫入：數據已安全，直接解除。
+    - 正式庫未見 (BET 當時沒寫入，或已被刪)：把本 session 內這幾列移除並清走基準，
+      避免日後在開賽後才補寫、或重複寫入；解除後由主裝置自動流程處理下一場。
+    - 結算旗標但正式庫仍是 Open (多半是另一裝置改動了該列，例如用家跟投)：
+      以正式庫的列取代本 session 的列，下一輪結算以最新內容重做。
+    回傳 None=沒有旗標或未到重試時間；False=查不到正式庫仍封鎖；True=已解除。
+    """
+    try:
+        ids = _v16410_unconfirmed_ids()
+        if not ids:
+            return None
+        now_ts = time.time()
+        if not force and now_ts - float(st.session_state.get('_v1873_last_try') or 0) < V1873_RELEASE_GAP_SEC:
+            return None
+        st.session_state['_v1873_last_try'] = now_ts
+        found = _v16410_read_sql_status(ids)
+        if found is None:
+            st.session_state['_v1873_note'] = ('無法讀取正式庫，暫時維持封鎖；'
+                                              f'{V1873_RELEASE_GAP_SEC} 秒後自動重試。')
+            return False
+        settle_ids = {str(x) for x in (st.session_state.get('_v16412_settle_unconfirmed') or [])}
+        absent = [i for i in ids if i not in found]
+        stale_open = [i for i in ids if i in settle_ids and i in found
+                      and str(found.get(i)) not in ('Settled', 'Void')]
+        df = st.session_state.get('df_db')
+        base = dict(st.session_state.get('_v1641_sql_base') or {})
+        if df is not None and not df.empty and (absent or stale_open):
+            cloud = None
+            if stale_open:
+                cloud = _v19_read_frame(_V19_CORE_COLS, ids=stale_open)
+                if cloud is None or cloud.empty:
+                    st.session_state['_v1873_note'] = '無法由正式庫重載相關注單，暫時維持封鎖；稍後自動重試。'
+                    return False
+                cloud = enforce_columns(process_legacy_columns(cloud), DB_COLUMNS)
+                hashes = _v1873_oh_hashes_for(stale_open)
+                if hashes is None:
+                    st.session_state['_v1873_note'] = '無法核對賠率走勢指紋，暫時維持封鎖；稍後自動重試。'
+                    return False
+                merged_hash = dict(st.session_state.get('_v19_oh_hash') or {})
+                merged_hash.update(hashes)
+                st.session_state['_v19_oh_hash'] = merged_hash
+            drop = set(absent) | set(stale_open)
+            keep = df[~df['ID'].astype(str).isin(drop)]
+            if cloud is not None and not cloud.empty:
+                keep = pd.concat([keep, cloud], ignore_index=True)
+                fresh = _v1512_fp(cloud) or {}
+                for rid in stale_open:
+                    if rid in fresh:
+                        base[rid] = fresh[rid]
+            for rid in absent:
+                base.pop(rid, None)
+            st.session_state.df_db = keep.reset_index(drop=True)
+            st.session_state['_v1641_sql_base'] = base
+        for k in ('_v16410_bet_unconfirmed', '_v16412_settle_unconfirmed', '_v16410_check'):
+            st.session_state.pop(k, None)
+        st.session_state.pop('_v163_sql_err', None)
+        stamp = get_hkt_now().strftime('%Y-%m-%d %H:%M:%S')
+        st.session_state['_v16410_resolved'] = stamp
+        present_n = len([i for i in ids if i in found])
+        st.session_state['_v1873_note'] = (
+            f'{stamp} 已自動核對並解除封鎖：正式庫已有 {present_n} 張、未見 {len(absent)} 張'
+            f'(已由本分頁移除)、由正式庫重載 {len(stale_open)} 張。')
+        return True
+    except Exception as exc:
+        st.session_state['_v1873_note'] = f'自動核對失敗 ({type(exc).__name__})，維持封鎖；稍後自動重試。'
+        return False
+
+
 def save_db_github(df, repo, path, token):
     # SQL 為正式注單儲存時，不把注單資料（包括復原記錄）附帶發佈到 GitHub。
     if (_v1512_is_main_db(path) or str(path).rsplit('/', 1)[-1] == PENDING_DB_FILE) and (
@@ -1569,6 +1671,9 @@ def save_db(df, filename, table_name, *, delete_ids=(), restore_ids=(), keep_loc
     if main_db and (st.session_state.get('_v16410_bet_unconfirmed')
                     or st.session_state.get('_v16412_settle_unconfirmed')):
         st.warning("本分頁有未獲確認的注單寫入或結算；已暫停寫入。請匯出報表並核對正式庫，勿重送。")
+        # V18.7.3：記下真實原因。舊版這裡不留任何錯誤，BET 失敗時狀態檔會引用更早之前
+        # 殘留的 SQL 錯誤（2026-12-01 22:32 的「時段結算的正式注單已變更」就是這樣誤導）。
+        st.session_state['_v163_sql_err'] = '寫入被本分頁的未確認旗標暫停 (非 SQL 連線或 egress 問題)'
         return False
     explicit_change = bool(delete_ids or restore_ids)
     _sql_ok1513 = False
@@ -11602,6 +11707,17 @@ def _follow_open_design(df_db, open_df, coef):
         return pd.DataFrame()
     tl_hist = v9_team_long(mt_hist)
     d = open_df.copy()
+    # V18.7.3：待結算注單來自核心快照，沒有 Odds_History (V18.4 起巨欄不隨載入讀入)。
+    # 沒有它就無法重建開賽前盤口，每張注單都會被當成「沒有規則證據」—— 這就是手機
+    # (新 session、只有核心欄) 的看盤規則對照全部空白、而主裝置 (注單剛在記憶體內建立、
+    # 帶有完整欄位) 卻有數據的原因。只按這幾張待結算注單的 ID 補讀，約數十列。
+    try:
+        _need = d['Odds_History'].isna() | d['Odds_History'].astype(str).str.strip().isin(['', 'nan', 'None']) \
+            if 'Odds_History' in d.columns else pd.Series(True, index=d.index)
+        if bool(_need.any()):
+            d = _v19_ensure(d, ['Odds_History'], ids=d.loc[_need, 'ID'].astype(str).tolist())
+    except Exception:
+        pass
     d['_md'] = pd.to_datetime(d['Match_Date'], errors='coerce')
     d['_dt'] = pd.to_datetime(d['Date'], errors='coerce')
     d['_md'] = d['_md'].fillna(d['_dt'].dt.normalize())
@@ -13571,6 +13687,8 @@ def main():
     has_gh = _has_secret("GITHUB_TOKEN") and _has_secret("GITHUB_REPO")
     
     st.sidebar.subheader("☁️ 數據同步狀態看板")
+    # V18.7.3：先自動核對並解除封鎖 (主裝置長開、用家不在電腦旁也能自癒)
+    _v1873_auto_release()
     if (_v16410_unconfirmed_ids()
             and (st.session_state.get('_v16410_bet_unconfirmed')
                  or st.session_state.get('_v16412_settle_unconfirmed'))):
@@ -13612,6 +13730,8 @@ def main():
                     st.rerun()
     if st.session_state.get('_v16410_resolved'):
         st.sidebar.caption(f"本分頁上次解除封鎖：{st.session_state['_v16410_resolved']} (香港時間)")
+    if st.session_state.get('_v1873_note'):
+        st.sidebar.caption(str(st.session_state['_v1873_note']))
     if has_sql:
         st.sidebar.info("已設定 PostgreSQL/SQL；不代表當刻讀寫成功。")
         _sql_seen = st.session_state.get('_fb_main_load_verified')
@@ -14895,6 +15015,7 @@ def main():
                         
                         st.session_state.df_db = pd.concat([st.session_state.df_db, pd.DataFrame(new_records)], ignore_index=True)
                         st.session_state.last_bet_id = new_records[-1]['ID']
+                        st.session_state.pop('_v163_sql_err', None)   # V18.7.3：不引用殘留的舊錯誤
                         try:
                             _saved_bet = save_db(st.session_state.df_db, db_file, db_table)
                         except Exception as _save_error:
