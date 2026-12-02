@@ -120,7 +120,7 @@ class WiringTests(unittest.TestCase):
         self.assertLess(seg.index("_v19_ensure"), seg.index("json.loads"))
 
     def test_version(self):
-        self.assertIn("FB_APP_RELEASE = 'V18.7.3'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.4'", SOURCE)
 
 
 if __name__ == "__main__":
