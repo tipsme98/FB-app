@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.4'
+FB_APP_RELEASE = 'V18.7.5'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1172,6 +1172,101 @@ def _v18_update_slot_rows(conn, changed):
             raise RuntimeError('未能唯一更新待結算注單；整場交易已取消')
 
 
+class _V1875Probe(Exception):
+    """V18.7.5：探針插入成功後用來回滾 SAVEPOINT 的內部訊號。"""
+
+
+_V1875_BLANK = {'', 'nan', 'NaN', 'None', 'NA', 'N/A', 'null', 'NULL', '<NA>'}
+
+
+def _v1875_root_msg(e, limit=260):
+    """V18.7.5：取出資料庫／驅動的真正錯誤句 (最底層)，放在最前面。
+    舊版只保留 str(e) 的前 180~300 字，而 pandas 的訊息以 INSERT 整句 SQL 開頭，
+    真正原因 (在句尾) 永遠被截掉，無法診斷。"""
+    seen, cur, chain = set(), e, []
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        nxt = getattr(cur, 'orig', None)
+        if not isinstance(nxt, BaseException):
+            nxt = cur.__cause__ or cur.__context__
+        cur = nxt
+    root = chain[-1]
+    msg = ' '.join(str(root).split())
+    if not msg:
+        msg = type(root).__name__
+    return f"{type(root).__name__}: {msg}"[:limit]
+
+
+def _v1875_numeric_columns(conn, table_name):
+    """V18.7.5：由正式庫讀出數值欄 (double/int/numeric) 的欄名；失敗回空集合 (退回原行為)。"""
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        from sqlalchemy import types as _sat
+        return {c['name'] for c in _sa_inspect(conn).get_columns(table_name, schema='public')
+                if isinstance(c['type'], (_sat.Float, _sat.Numeric, _sat.Integer))}
+    except Exception:
+        return set()
+
+
+def _v1875_clean_frame(changed, numeric_cols=()):
+    """V18.7.5：寫入前清理。
+    1) 數值欄的空白字串 / 'nan' / 'None' 轉 NULL，其餘用 to_numeric 強制轉數字
+       (空字串寫入 double precision 欄位會令整批 INSERT 失敗)。
+    2) 文字欄移除 NUL (0x00) 字元 (PostgreSQL 不接受)，非字串物件轉 str；缺值 → NULL。"""
+    changed = changed.copy()
+    num = set(numeric_cols or ())
+    for col in list(changed.columns):
+        s = changed[col]
+        if col in num:
+            def _blank(x):
+                if x is None:
+                    return None
+                if isinstance(x, str) and x.strip() in _V1875_BLANK:
+                    return None
+                return x
+            changed[col] = pd.to_numeric(s.astype(object).map(_blank), errors='coerce')
+        elif s.dtype == 'object' or pd.api.types.is_string_dtype(s):
+            changed[col] = s.astype(object).map(
+                lambda x: (str(x).replace('\x00', '') if pd.notna(x) else None))
+    return changed
+
+
+def _v1875_insert_rows(conn, changed, table_name):
+    """V18.7.5：先整批寫入 (SAVEPOINT 內)；失敗時逐列逐欄探針找出壞欄，
+    該欄寫 NULL 後仍保存其餘資料，不再因單一欄位問題令整張注單丟失。
+    回傳 [(ID, 欄名, 錯誤句)]；整批成功回空 list。"""
+    kw = dict(schema='public', if_exists='append', index=False)
+    try:
+        with conn.begin_nested():
+            changed.to_sql(table_name, conn, **kw)
+        return []
+    except Exception as e_all:
+        first = _v1875_root_msg(e_all)
+    bad = []
+    for pos in range(len(changed)):
+        row = changed.iloc[[pos]].copy()
+        rid = str(row['ID'].iloc[0])
+        for col in [c for c in row.columns if c != 'ID']:
+            try:
+                with conn.begin_nested():
+                    row[['ID', col]].to_sql(table_name, conn, **kw)
+                    raise _V1875Probe()
+            except _V1875Probe:
+                continue
+            except Exception as e_col:
+                bad.append((rid, col, _v1875_root_msg(e_col)))
+                row[col] = None
+        try:
+            with conn.begin_nested():
+                row.to_sql(table_name, conn, **kw)
+        except Exception as e_row:
+            raise RuntimeError(f"逐列寫入仍失敗 {rid}：{_v1875_root_msg(e_row)}；整批原因：{first}") from e_row
+    if not bad:
+        raise RuntimeError(f"整批寫入失敗但逐欄探針找不到壞欄：{first}")
+    return bad
+
+
 def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
     """主表安全寫入：缺列不是刪除；所有列替換、墓碑及 Undo 同一 PostgreSQL 交易。"""
     try:
@@ -1200,6 +1295,7 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
             changed = _v19_hydrate_for_write(changed)
         if changed['ID'].astype(str).duplicated().any():
             raise ValueError('待寫入注單包含重複 ID；原資料未變更')
+        _bad_cells = []
         slot_expected = st.session_state.get('_v18_slot_expected')
         if slot_expected is not None and (not slot_expected or from_fallback or deleted or restored
                 or set(changed_ids) != set(slot_expected) or not changed['Status'].eq('Settled').all()):
@@ -1296,10 +1392,13 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
             else:
                 batched(conn, 'DELETE FROM public."football_bets" WHERE "ID" IN :ids', deleted | write_ids)
                 if write_ids:
-                    for col in changed.columns:
-                        if changed[col].dtype == 'object':
-                            changed[col] = changed[col].map(lambda x: str(x) if pd.notna(x) else None)
-                    changed.to_sql(table_name, conn, schema='public', if_exists='append', index=False)
+                    changed = _v1875_clean_frame(changed, _v1875_numeric_columns(conn, table_name))
+                    _bad_cells = _v1875_insert_rows(conn, changed, table_name)
+        # V18.7.5：有欄位被迫寫成 NULL → 記錄到狀態檔／session，供交接診斷。
+        if _bad_cells:
+            _msg = '；'.join(f"{c}={m[:80]}" for _, c, m in _bad_cells[:4])
+            st.session_state['_v1875_bad_cells'] = _bad_cells[:20]
+            st.session_state['_v163_sql_warn'] = f"V18.7.5 已自動修復欄位：{_msg}"
         # 僅在 COMMIT 成功後記錄 SQL 基準；備份成功不能推進 SQL 基準。
         st.session_state['_v1641_sql_base'] = {**{i:h for i,h in base.items() if i not in deleted},
                                              **{i:fp[i] for i in write_ids}}
@@ -1313,7 +1412,8 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
         return True
     except Exception as e:
         st.error(f"SQL 資料庫儲存失敗: {e}")
-        st.session_state['_v163_sql_err'] = str(e)[:300]   # V16.3.1：側邊欄顯示實際錯誤
+        # V16.3.1：側邊欄顯示實際錯誤。V18.7.5：真正原因 (最底層訊息) 放最前面。
+        st.session_state['_v163_sql_err'] = (_v1875_root_msg(e, 200) + ' || ' + str(e)[:100])[:320]
         return False
 
 def _v1512_merge_pending_on_load():
@@ -14992,6 +15092,7 @@ def main():
                         st.session_state.df_db = pd.concat([st.session_state.df_db, pd.DataFrame(new_records)], ignore_index=True)
                         st.session_state.last_bet_id = new_records[-1]['ID']
                         st.session_state.pop('_v163_sql_err', None)   # V18.7.3：不引用殘留的舊錯誤
+                        st.session_state.pop('_v163_sql_warn', None)
                         try:
                             _saved_bet = save_db(st.session_state.df_db, db_file, db_table)
                         except Exception as _save_error:
@@ -15008,6 +15109,8 @@ def main():
                         # V14.12：自動模式 — 投注已寫入，自動切換至賽果結算
                         if _v15_on('BET'):
                             _a15 = st.session_state['v15_auto']
+                            if _saved_bet and st.session_state.get('_v163_sql_warn'):
+                                _v15_log(_a15, "⚠️ " + str(st.session_state.pop('_v163_sql_warn'))[:260], 'warn')
                             if not _saved_bet:
                                 st.session_state['_v16410_bet_unconfirmed'] = [
                                     str(r['ID']) for r in new_records
@@ -15017,7 +15120,7 @@ def main():
                                 # V18.6：把 SQL 實際錯誤一併寫入狀態檔，方便日後診斷
                                 _v6_err = str(st.session_state.get('_v163_sql_err') or '').strip()
                                 _v15_log(_a15, "BET 未獲主儲存確認，已停止本批次；保留本頁並匯出報表，先核對正式庫，勿重送。"
-                                               + (f" 原因：{_v6_err[:180]}" if _v6_err else ""), 'err')
+                                               + (f" 原因：{_v6_err[:260]}" if _v6_err else ""), 'err')
                                 _v15_save_remote(_a15)
                                 st.rerun()
                             _a15['bets'] = _a15.get('bets', 0) + len(new_records)
