@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.5'
+FB_APP_RELEASE = 'V18.7.6'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1172,6 +1172,67 @@ def _v18_update_slot_rows(conn, changed):
             raise RuntimeError('未能唯一更新待結算注單；整場交易已取消')
 
 
+_V1876_INPUT_COLS = ('Bet_Type', 'Selection', 'Initial_Line', 'Initial_Odds', 'System_Stake',
+                     'User_Stake', 'Tipsme_Match_ID', 'Match_Date', 'Home_Team', 'Away_Team')
+
+
+def _v1876_norm(v):
+    """V18.7.6：比較用正規化 — 空值／NaN 視為空字串，數字統一格式，其餘去前後空白。"""
+    try:
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            return ''
+    except (TypeError, ValueError):
+        pass
+    t = str(v).strip()
+    if t.lower() in ('nan', 'none', '<na>'):
+        return ''
+    try:
+        return format(float(t), '.10g')
+    except (TypeError, ValueError):
+        pass
+    return re.sub(r'^(\d{4}-\d{2}-\d{2}) 00:00:00$', r'\1', t)
+
+
+def _v1876_slot_relaxed_check(conn, expected, changed):
+    """V18.7.6：時段結算的「完整指紋」比對失敗時的第二道核對 (只比決定盈虧的輸入欄)。
+    條件：每個 ID 在正式庫剛好一列、仍為 Open，且 Bet_Type／Selection／盤口／賠率／注碼／
+    比賽 ID／日期／隊名與本次要寫入的資料一致 → 盈虧計算所用輸入沒有被改動，可只更新結算欄位。
+    回傳 (通過與否, 說明, 不一致的非結算欄名清單)。"""
+    from sqlalchemy import text, bindparam
+    ids = sorted(expected)
+    cols = ['ID', 'Status'] + [c for c in DB_COLUMNS if c not in ('ID', 'Status')
+                               and c not in _V19_HEAVY_COLS]
+    stmt = text('SELECT ' + ', '.join(f'"{c}"' for c in cols)
+                + ' FROM public."football_bets" WHERE "ID" IN :ids'
+                ).bindparams(bindparam('ids', expanding=True))
+    rows = []
+    for off in range(0, len(ids), 500):
+        rows += [dict(r) for r in conn.execute(stmt, {'ids': ids[off:off + 500]}).mappings()]
+    if len(rows) != len(ids):
+        return False, f'正式庫找到 {len(rows)} 列，預期 {len(ids)} 列', []
+    notopen = [str(r['ID']) for r in rows if r['Status'] != 'Open']
+    if notopen:
+        return False, f'已不是 Open：{notopen[:3]}', []
+    mine = changed.drop_duplicates('ID').set_index(changed.drop_duplicates('ID')['ID'].astype(str))
+    bad_inputs, other_diff = [], set()
+    skip = set(_V18_SETTLEMENT_COLUMNS) | {'ID', 'Status'}
+    for r in rows:
+        rid = str(r['ID'])
+        if rid not in mine.index:
+            return False, f'本次寫入缺少 {rid}', []
+        for c in cols:
+            if c in skip or c not in mine.columns:
+                continue
+            if _v1876_norm(r[c]) != _v1876_norm(mine.at[rid, c]):
+                if c in _V1876_INPUT_COLS:
+                    bad_inputs.append(c)
+                else:
+                    other_diff.add(c)
+    if bad_inputs:
+        return False, '輸入欄已被改動：' + ','.join(sorted(set(bad_inputs))), sorted(other_diff)
+    return True, 'ok', sorted(other_diff)
+
+
 class _V1875Probe(Exception):
     """V18.7.5：探針插入成功後用來回滾 SAVEPOINT 的內部訊號。"""
 
@@ -1288,6 +1349,11 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
         base = st.session_state.get('_v1641_sql_base', {})
         changed_ids = {i for i, h in fp.items() if base.get(i) != h} | restored
         ids = df['ID'].astype(str)
+        _slot_exp0 = st.session_state.get('_v18_slot_expected')
+        if _slot_exp0 and not (from_fallback or deleted or restored):
+            # V18.7.6：時段結算只寫本場注單；其他列與基準指紋不同 (例如另一場剛寫入的
+            # 注單、跟投備註) 不再令整場結算以「範圍不符」中止，它們留待一般儲存處理。
+            changed_ids = set(_slot_exp0) & set(ids)
         changed = df.loc[ids.isin(changed_ids)].copy()
         # V19：寫入前補回這幾列的 JSON 巨欄。核心快照不含巨欄（或只載入了其他列），
         # 直接 to_sql 會用空白覆蓋正式庫的分析資料；這裡只按 ID 讀回需要寫的幾列。
@@ -1317,7 +1383,13 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
             if not changed_ids and not deleted:
                 return True
             if slot_expected is not None and not _v18_check_slot_rows(conn, slot_expected):
-                raise RuntimeError('時段結算的正式注單已變更；請重新載入並核對，不要重送')
+                # V18.7.6：完整指紋不符時，改核對決定盈虧的輸入欄；輸入沒變就只更新結算欄位，
+                # 並把不一致的欄名寫入日誌供診斷。輸入有變／已非 Open 則照舊中止。
+                _ok_rel, _why_rel, _diff_rel = _v1876_slot_relaxed_check(conn, slot_expected, changed)
+                if not _ok_rel:
+                    raise RuntimeError('時段結算的正式注單已變更；請重新載入並核對，不要重送 ('
+                                       + str(_why_rel)[:120] + ')')
+                st.session_state['_v1876_slot_diff'] = ','.join(_diff_rel)[:160]
             if slot_expected is None:
                 conn.execute(text(f'CREATE TABLE IF NOT EXISTS public."{V164_TOMB_TABLE}" '
                                   '("id" TEXT PRIMARY KEY, "deleted_at" TEXT)'))
@@ -10971,23 +11043,8 @@ def _v18_open_match_ids(engine, day):
         return None
 
 
-def _v18_try_slot():
-    if (not _has_secret('DB_URL') or st.session_state.get('editing_bet_id')
-            or st.session_state.get('_v16410_bet_unconfirmed')
-            or st.session_state.get('_v16412_settle_unconfirmed')):
-        return False
-    now = get_hkt_now()
-    cfg = _v1511_sched_load()
-    due = _v18_slot_due(now, cfg) if cfg else None
-    if not due:
-        return False
-    key, day, t0, t1 = due
-    attempt = st.session_state.get('_v18_slot_attempt')
-    if attempt and attempt[0] == key and now.timestamp() - attempt[1] < _V18_SLOT_RETRY_SECONDS:
-        return False
-    if _v15_status_phase(_v15_load_remote()) in ('running', 'unknown'):
-        return False
-    st.session_state['_v18_slot_attempt'] = (key, now.timestamp())
+def _v18_start_slot_run(key, day, t0, t1, *, claim=True):
+    """啟動一次「只結算、不補建注單」的批次。claim=False 用於 V18.7.6 補跑 (不佔用時段執行權)。"""
     engine = _v163_sql_engine()
     if engine is None or engine.dialect.name != 'postgresql':
         return False
@@ -11010,7 +11067,7 @@ def _v18_try_slot():
     fp = _v1512_fp(official) if queue else None
     if not queue or not fp or _v15_status_phase(_v15_load_remote()) in ('running', 'unknown'):
         return False
-    if not _v18_claim_slot(engine, key):
+    if claim and not _v18_claim_slot(engine, key):
         return False
     st.session_state.update(df_db=official, _v1641_sql_base=fp, _v1641_fallback_base=False)
     # Do not replace a manually loaded season's schedule in the settlement-only path.
@@ -11019,9 +11076,62 @@ def _v18_try_slot():
         't0': t0, 't1': t1, 'rounds': [], 'queue': queue, 'idx': 0, 'step': 'FILL',
         'log': [], 'tries': 0, 'err': 0, 'done': 0, 'bets': 0, 'failed': [], 'sid': _v15_new_sid(),
     }
-    _v15_log(f'時段結算：{ymd} {t0}–{t1}（香港）有 {len(queue)} 場待核對並結算，不補建注單。')
+    if claim:
+        _v15_log(f'時段結算：{ymd} {t0}–{t1}（香港）有 {len(queue)} 場待核對並結算，不補建注單。')
+    else:
+        _v15_log(f'🔧 V18.7.6 自動補跑結算：{ymd} 有 {len(queue)} 場已完場但仍待結算，不補建注單。')
     _v15_save_remote(st.session_state['v15_auto'])
     return True
+
+
+V1876_CATCHUP_GAP_SEC = 20 * 60
+V1876_CATCHUP_MAX_TRIES = 3
+V1876_CATCHUP_DAYS = 3
+
+
+def _v1876_try_catchup():
+    """V18.7.6 自動修復：時段結算失敗、被跳過、或主裝置曾離線而錯過時，不必等用家排錯。
+    每 20 分鐘最多檢查一次，向前看 3 天 (今天、昨天、前天) 仍為 Open 且賽果已出的場次，
+    以同一條安全的「只結算」流程補跑；同一天最多補跑 3 次，之後留待每日排程。"""
+    now = get_hkt_now()
+    last = float(st.session_state.get('_v1876_catchup_ts') or 0)
+    if now.timestamp() - last < V1876_CATCHUP_GAP_SEC:
+        return False
+    st.session_state['_v1876_catchup_ts'] = now.timestamp()
+    if _v15_status_phase(_v15_load_remote()) in ('running', 'unknown'):
+        return False
+    tries = st.session_state.setdefault('_v1876_catchup_tries', {})
+    for back in range(V1876_CATCHUP_DAYS - 1, -1, -1):
+        day = now.date() - timedelta(days=back)
+        ymd = day.isoformat()
+        if int(tries.get(ymd, 0)) >= V1876_CATCHUP_MAX_TRIES:
+            continue
+        key = f"catchup {now.strftime('%Y-%m-%d %H:%M')}"
+        if _v18_start_slot_run(key, day, '00:00', '23:59', claim=False):
+            tries[ymd] = int(tries.get(ymd, 0)) + 1
+            return True
+    return False
+
+
+def _v18_try_slot():
+    if (not _has_secret('DB_URL') or st.session_state.get('editing_bet_id')
+            or st.session_state.get('_v16410_bet_unconfirmed')
+            or st.session_state.get('_v16412_settle_unconfirmed')):
+        return False
+    now = get_hkt_now()
+    cfg = _v1511_sched_load()
+    due = _v18_slot_due(now, cfg) if cfg else None
+    if not due:
+        # V18.7.6：沒有新時段到期時，檢查有沒有失敗／錯過而需補跑的結算。
+        return _v1876_try_catchup() if cfg and cfg.get('settlement_slots') else False
+    key, day, t0, t1 = due
+    attempt = st.session_state.get('_v18_slot_attempt')
+    if attempt and attempt[0] == key and now.timestamp() - attempt[1] < _V18_SLOT_RETRY_SECONDS:
+        return False
+    if _v15_status_phase(_v15_load_remote()) in ('running', 'unknown'):
+        return False
+    st.session_state['_v18_slot_attempt'] = (key, now.timestamp())
+    return _v18_start_slot_run(key, day, t0, t1, claim=True)
 
 
 def _v18_slot_check_result(info, match):
@@ -16066,6 +16176,8 @@ def main():
                             settlement.at[idx, 'Unit_Profit'] = unit_profit
                             settlement.at[idx, 'Result_Label'] = res_label
 
+                        st.session_state.pop('_v163_sql_err', None)   # V18.7.6：不引用殘留的舊錯誤
+                        st.session_state.pop('_v1876_slot_diff', None)
                         try:
                             if _daily_settle and _sa15.get('settlement_slot'):
                                 st.session_state['_v18_slot_expected'] = (
@@ -16080,9 +16192,17 @@ def main():
                             if _v15_is_control_exc(exc):
                                 raise
                             _settle_ok = False
+                            st.session_state['_v163_sql_err'] = _v1875_root_msg(exc, 240)
+                        if _settle_ok and st.session_state.get('_v1876_slot_diff') is not None and _v15_on('SETTLE_CONFIRM'):
+                            _v15_log(st.session_state['v15_auto'], "⚠️ V18.7.6 時段結算：完整指紋不符但結算輸入一致，已只更新結算欄位"
+                                     + (f"（不一致欄：{st.session_state.get('_v1876_slot_diff')}）"
+                                        if st.session_state.get('_v1876_slot_diff') else ""))
                         if not _settle_ok:
                             st.session_state['_v16412_settle_unconfirmed'] = settlement.loc[idx_to_settle, 'ID'].astype(str).tolist()
                             _warn_settle = "結算未獲正式儲存確認，畫面保留待結算；請核對正式庫，勿重送。"
+                            _why_settle = str(st.session_state.get('_v163_sql_err') or '').strip()
+                            if _why_settle:
+                                _warn_settle += f" 原因：{_why_settle[:240]}"
                             if _v15_on('SETTLE_CONFIRM'):
                                 _a15 = st.session_state['v15_auto']
                                 _a15['active'] = False
