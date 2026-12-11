@@ -65,7 +65,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("_lines.append(", loop)
 
     def test_release_bumped(self):
-        self.assertIn("FB_APP_RELEASE = 'V18.7.8'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.9'", SOURCE)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.8'
+FB_APP_RELEASE = 'V18.7.9'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -11992,11 +11992,13 @@ def _follow_analysis(df_db):
                str(_st['ID'].iloc[-1]) if len(_st) else '')
     except Exception:
         sig = (len(df_db), '', '')
+    _now_ts = get_hkt_now().timestamp()
     box = st.session_state.get('_follow_analysis_v1')
     if box and box.get('sig') == sig:
-        return box.get('data')
+        # V18.7.9：失敗 (data=None) 只快取 V1879_RETRY_SEC，之後重試，不再整個時段沿用失敗結果。
+        if box.get('data') is not None or (_now_ts - float(box.get('ts') or 0)) < V1879_RETRY_SEC:
+            return box.get('data')
     # V19：容器層共用（同一程序內其他 session／手機重開不必重算重讀）
-    _now_ts = get_hkt_now().timestamp()
     _shared = _V19_FOLLOW_STORE.get(sig)
     if not (_shared and (_now_ts - _shared.get('ts', 0)) < 1800):
         # V18.7.0：容器重啟／重新部署後，先試磁碟快取，避免手機重開再等 20 至 60 秒
@@ -12020,7 +12022,7 @@ def _follow_analysis(df_db):
             data = dict(D=D, names=names, M=M, coef=coef, hist=hist, report=report)
     except Exception:
         data = None
-    st.session_state['_follow_analysis_v1'] = {'sig': sig, 'data': data}
+    st.session_state['_follow_analysis_v1'] = {'sig': sig, 'data': data, 'ts': _now_ts}
     if data is not None:
         for _k in [k for k, v in _V19_FOLLOW_STORE.items()
                    if (_now_ts - v.get('ts', 0)) >= 1800]:
@@ -12525,6 +12527,7 @@ V1878_RULES = (('樣本', 'n', 100.0, '>', '{:.0f}'),
                ('單位盈虧', 'net', 3.0, '>', '{:+.2f}U'),
                ('命中率', 'hit', 0.55, '>', '{:.1%}'))
 V1878_MIN_MET = 2
+V1879_RETRY_SEC = 300
 V1878_RECENT_HOURS = 3
 V1878_MAX_PER_TICK = 10
 V1878_TG_USERNAME = 'immutant8'
@@ -12751,8 +12754,36 @@ def _v1878_kickoff(row):
     return (t + timedelta(minutes=30), True) if t != datetime.min else (None, True)
 
 
+def _v1878_beat(out):
+    """V18.7.9：每次檢查都寫一列 `__tick__` 心跳 (時間、候選數、已發數、訊息)。
+    純診斷用途；任何失敗都靜靜略過，不影響提醒本身。"""
+    try:
+        from sqlalchemy import text
+        eng = _v1878_engine()
+        if eng is None:
+            return
+        payload = json.dumps({'checked': int(out.get('checked') or 0),
+                              'sent': int(out.get('sent') or 0),
+                              'msg': str(out.get('msg') or '')[:200]}, ensure_ascii=False)
+        now = get_hkt_now().strftime('%Y-%m-%d %H:%M:%S')
+        with eng.begin() as conn:
+            conn.execute(text(f'INSERT INTO public."{V1878_NOTIFY_TABLE}" ("id","sent_at","state") '
+                              "VALUES ('__tick__', :t, :s) "
+                              'ON CONFLICT ("id") DO UPDATE SET "sent_at"=:t, "state"=:s'),
+                         {'t': now, 's': payload})
+    except Exception:
+        return
+
+
 def _v1878_tick(df_db=None, send=None):
-    """主裝置每 5 分鐘呼叫。回傳 dict 供狀態顯示。send 可注入 (測試用)。"""
+    """主裝置每 5 分鐘呼叫。回傳 dict 供狀態顯示。send 可注入 (測試用)。
+    V18.7.9：結果寫入 `__tick__` 心跳，靜默失敗可追查。"""
+    out = _v1878_tick_core(df_db, send)
+    _v1878_beat(out)
+    return out
+
+
+def _v1878_tick_core(df_db=None, send=None):
     send = send or _v1878_send
     out = {'sent': 0, 'checked': 0, 'msg': ''}
     if not _v1878_secret('TELEGRAM_BOT_TOKEN'):

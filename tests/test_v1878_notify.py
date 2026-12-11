@@ -11,8 +11,8 @@ import pandas as pd
 APP = Path(__file__).resolve().parents[1] / "FB-app.py"
 SOURCE = APP.read_text(encoding="utf-8")
 NAMES = {'_v1878_conditions', '_v1878_fmt_stake', '_v1878_build_message', '_v1878_candidates',
-         '_v1878_kickoff', '_v1878_tick', '_v1877_is_user_bet', '_follow_rule_line',
-         '_v162_follow_record_time'}
+         '_v1878_kickoff', '_v1878_tick', '_v1878_tick_core', '_v1878_beat', '_v1877_is_user_bet',
+         '_follow_rule_line', '_v162_follow_record_time'}
 CONSTS = {'V1878_RULES', 'V1878_MIN_MET', 'V1878_RECENT_HOURS', 'V1878_MAX_PER_TICK', 'V1878_APP_URL',
           'V1878_TG_USERNAME', 'V1878_NOTIFY_TABLE'}
 NOW = datetime(2026, 12, 11, 20, 0)
@@ -148,7 +148,7 @@ class Wiring(unittest.TestCase):
     def test_hooks(self):
         self.assertIn("_fr2(_v1878_fragment_body)()", SOURCE)
         self.assertIn("_v1878_render_settings()", SOURCE)
-        self.assertIn("FB_APP_RELEASE = 'V18.7.8'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.9'", SOURCE)
         self.assertNotIn("TELEGRAM_BOT_TOKEN = '", SOURCE)   # 不得把 token 寫進程式碼
 
 

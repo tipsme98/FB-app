@@ -66,7 +66,7 @@ class SourceGuards(unittest.TestCase):
         self.assertIn("永久備份還原", SOURCE)
 
     def test_release(self):
-        self.assertIn("FB_APP_RELEASE = 'V18.7.8'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.9'", SOURCE)
 
 
 if __name__ == "__main__":
