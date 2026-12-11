@@ -128,7 +128,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("_v1648_auto_takeover()", head)
 
     def test_release_bumped(self):
-        self.assertIn("FB_APP_RELEASE = 'V18.7.7'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.8'", SOURCE)
 
     def test_switch_present(self):
         self.assertIn('key="v1871_autotake"', SOURCE)

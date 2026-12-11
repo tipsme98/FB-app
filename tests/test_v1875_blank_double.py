@@ -113,7 +113,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("_v1875_insert_rows(conn, changed, table_name)", SOURCE)
         self.assertIn("_v1875_clean_frame(changed, _v1875_numeric_columns(conn, table_name))", SOURCE)
         self.assertIn("_v1875_root_msg(e, 200)", SOURCE)
-        self.assertIn("FB_APP_RELEASE = 'V18.7.7'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.8'", SOURCE)
 
 
 if __name__ == '__main__':

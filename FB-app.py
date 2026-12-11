@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.7'
+FB_APP_RELEASE = 'V18.7.8'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -12252,6 +12252,10 @@ def v162_render_follow_tab():
     except Exception:
         pass
 
+    try:
+        _v1878_render_settings()
+    except Exception:
+        pass
     df_db = st.session_state.get('df_db')
     if df_db is None or df_db.empty:
         st.info("數據庫尚未載入完成，請稍後再試。")
@@ -12508,6 +12512,335 @@ def v162_render_follow_tab():
                         st.rerun()
 
 
+# ==============================================================================
+# --- V18.7.8 Telegram 跟投提醒：符合條件的系統注單即時推送到手機 ---
+# ==============================================================================
+# 條件 (任意 2 項或以上)：樣本 > 100、ROI > 3%、單位盈虧 > 3U、命中率 > 55%。
+# 數值來自「用家跟投」頁的看盤規則對照 (_follow_rule_states)，與頁面顯示完全一致。
+# 只做提醒；不登入馬會、不代為下注。主裝置每 5 分鐘檢查一次；多個分頁同時在線也不會
+# 重複發送 (football_notify_log 以注單 ID 原子登記)。Token 放在 Streamlit secrets，不進 GitHub。
+V1878_NOTIFY_TABLE = 'football_notify_log'
+V1878_RULES = (('樣本', 'n', 100.0, '>', '{:.0f}'),
+               ('ROI', 'roi', 0.03, '>', '{:+.2%}'),
+               ('單位盈虧', 'net', 3.0, '>', '{:+.2f}U'),
+               ('命中率', 'hit', 0.55, '>', '{:.1%}'))
+V1878_MIN_MET = 2
+V1878_RECENT_HOURS = 3
+V1878_MAX_PER_TICK = 10
+V1878_TG_USERNAME = 'immutant8'
+V1878_APP_URL = 'https://fb-app-bal47e3apytjeacku5g86t.streamlit.app/?tab=2'
+
+
+def _v1878_conditions(info):
+    """回傳 (符合的條件名稱列表, 明細列表[(名稱, 數值字串, 是否符合)])；缺值視為不符合。"""
+    met, detail = [], []
+    for label, key, thr, _op, fmt in V1878_RULES:
+        try:
+            v = float((info or {}).get(key))
+            ok = v > thr
+            txt = fmt.format(v)
+        except (TypeError, ValueError):
+            ok, txt = False, '—'
+        detail.append((label, txt, ok))
+        if ok:
+            met.append(label)
+    return met, detail
+
+
+def _v1878_fmt_stake(x):
+    try:
+        return f"${float(x):,.0f}"
+    except (TypeError, ValueError):
+        return '$0'
+
+
+def _v1878_build_message(tournament, match, kickoff, items, now=None, kickoff_est=False):
+    """純文字訊息 (不用 Markdown，免跳脫問題)。items: [{'row': dict, 'info': dict}]"""
+    now = now or get_hkt_now()
+    lines = [f"⚽ 跟投提醒｜{tournament}", str(match)]
+    if kickoff is not None:
+        mins = int((kickoff - now).total_seconds() // 60)
+        when = f"{kickoff.strftime('%m-%d %H:%M')} (香港)" + ("，約" if kickoff_est else "")
+        rest = f"還有 {mins} 分鐘" if mins >= 0 else f"已開賽 {-mins} 分鐘"
+        lines.append(f"開賽：{when}（{rest}）")
+    else:
+        lines.append("開賽：未能取得")
+    for it in items:
+        r, info = it['row'], it['info']
+        met, detail = _v1878_conditions(info)
+        head = f"{r.get('Bet_Type', '')} {r.get('Selection', '')}"
+        try:
+            ln = float(r.get('Initial_Line'))
+            head += f" {ln:+g}" if str(r.get('Bet_Type')) == '讓球' else f" {ln:g}"
+        except (TypeError, ValueError):
+            pass
+        head += f" @{r.get('Initial_Odds')}"
+        sys_stk = pd.to_numeric(r.get('System_Stake'), errors='coerce')
+        kind = f"系統實注 {_v1878_fmt_stake(sys_stk)}" if (pd.notna(sys_stk) and sys_stk > 0) else "系統模擬注 ($0)"
+        lines.append('')
+        lines.append(f"▶ {head}｜{kind}")
+        lines.append("符合 " + f"{len(met)}/4：" + ' '.join(f"{'✓' if ok else '✗'}{lb} {tx}" for lb, tx, ok in detail))
+        plain = _follow_rule_line(r.get('Bet_Type'), r.get('Selection'), info).replace('**', '').replace('  \n', '\n')
+        lines.append("看盤規則對照：")
+        lines.append(plain)
+        ex = []
+        for lab, k in (('模型概率', 'Model_Prob'), ('市場概率', 'Market_Prob'), ('Edge', 'Edge'), ('閘門', 'Gate')):
+            v = r.get(k)
+            if v not in (None, '') and str(v) != 'nan':
+                try:
+                    ex.append(f"{lab} {float(v):.3f}")
+                except (TypeError, ValueError):
+                    ex.append(f"{lab} {v}")
+        if ex:
+            lines.append('｜'.join(ex))
+    lines.append('')
+    lines.append("即場盤口或賠率有變：在跟投頁勾選「即場／自訂盤口及賠率」再記錄。")
+    lines.append(V1878_APP_URL)
+    return '\n'.join(lines)[:3900]
+
+
+def _v1878_secret(name):
+    try:
+        if _has_secret(name) and st.secrets[name]:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    return str(os.environ.get(name, '') or '').strip()
+
+
+def _v1878_engine():
+    try:
+        return _v163_sql_engine()
+    except Exception:
+        return None
+
+
+def _v1878_ensure_table(conn):
+    from sqlalchemy import text
+    conn.execute(text(f'CREATE TABLE IF NOT EXISTS public."{V1878_NOTIFY_TABLE}" '
+                      '("id" TEXT PRIMARY KEY, "sent_at" TEXT, "state" TEXT)'))
+    conn.execute(text(f'ALTER TABLE public."{V1878_NOTIFY_TABLE}" ENABLE ROW LEVEL SECURITY'))
+
+
+def _v1878_already(ids):
+    """已登記 (已發送／已略過) 的注單 ID 集合。"""
+    from sqlalchemy import text, bindparam
+    eng = _v1878_engine()
+    if eng is None or not ids:
+        return set()
+    with eng.begin() as conn:
+        _v1878_ensure_table(conn)
+        stmt = text(f'SELECT "id" FROM public."{V1878_NOTIFY_TABLE}" WHERE "id" IN :ids'
+                    ).bindparams(bindparam('ids', expanding=True))
+        return {str(r[0]) for r in conn.execute(stmt, {'ids': sorted(set(ids))})}
+
+
+def _v1878_claim(ids, state):
+    """原子登記；回傳這次真正登記成功 (之前沒人登記) 的 ID 列表。"""
+    from sqlalchemy import text
+    eng = _v1878_engine()
+    if eng is None:
+        return []
+    got = []
+    now = get_hkt_now().strftime('%Y-%m-%d %H:%M:%S')
+    with eng.begin() as conn:
+        _v1878_ensure_table(conn)
+        for i in sorted(set(ids)):
+            n = conn.execute(text(f'INSERT INTO public."{V1878_NOTIFY_TABLE}" ("id","sent_at","state") '
+                                  'VALUES (:i,:t,:s) ON CONFLICT ("id") DO NOTHING'),
+                             {'i': i, 't': now, 's': state}).rowcount
+            if n:
+                got.append(i)
+    return got
+
+
+def _v1878_unclaim(ids):
+    from sqlalchemy import text, bindparam
+    eng = _v1878_engine()
+    if eng is None or not ids:
+        return
+    with eng.begin() as conn:
+        conn.execute(text(f'DELETE FROM public."{V1878_NOTIFY_TABLE}" WHERE "id" IN :ids'
+                          ).bindparams(bindparam('ids', expanding=True)), {'ids': sorted(set(ids))})
+
+
+def _v1878_chat_id(token):
+    """Chat ID：secrets TELEGRAM_CHAT_ID 優先；否則讀取已存的；否則用 getUpdates 自動找
+    用戶名為 immutant8 的私訊 (用家先對 bot 按 Start / 發一句話)，找到後存起來。"""
+    cid = _v1878_secret('TELEGRAM_CHAT_ID')
+    if cid:
+        return cid
+    from sqlalchemy import text
+    eng = _v1878_engine()
+    if eng is not None:
+        try:
+            with eng.begin() as conn:
+                _v1878_ensure_table(conn)
+                r = conn.execute(text(f'SELECT "sent_at" FROM public."{V1878_NOTIFY_TABLE}" WHERE "id"=\'__chat__\'')).first()
+                if r and r[0]:
+                    return str(r[0])
+        except Exception:
+            pass
+    try:
+        want = (_v1878_secret('TELEGRAM_USERNAME') or V1878_TG_USERNAME).lstrip('@').lower()
+        resp = requests.get(f'https://api.telegram.org/bot{token}/getUpdates', timeout=15)
+        for u in reversed((resp.json() or {}).get('result') or []):
+            m = u.get('message') or u.get('edited_message') or {}
+            chat = m.get('chat') or {}
+            frm = m.get('from') or {}
+            if chat.get('type') == 'private' and str(frm.get('username') or '').lower() == want:
+                cid = str(chat.get('id'))
+                if eng is not None:
+                    with eng.begin() as conn:
+                        conn.execute(text(f'INSERT INTO public."{V1878_NOTIFY_TABLE}" ("id","sent_at","state") '
+                                          'VALUES (\'__chat__\', :c, \'chat\') ON CONFLICT ("id") DO UPDATE SET "sent_at"=:c'),
+                                     {'c': cid})
+                return cid
+    except Exception:
+        pass
+    return ''
+
+
+def _v1878_send(message):
+    """發送 Telegram 訊息。回傳 (ok, 說明)。"""
+    token = _v1878_secret('TELEGRAM_BOT_TOKEN')
+    if not token:
+        return False, '未設定 TELEGRAM_BOT_TOKEN (Streamlit secrets)'
+    cid = _v1878_chat_id(token)
+    if not cid:
+        return False, f'找不到 @{V1878_TG_USERNAME} 的對話：請先在 Telegram 對你的 bot 按 Start 並發一句話'
+    try:
+        resp = requests.post(f'https://api.telegram.org/bot{token}/sendMessage',
+                             json={'chat_id': cid, 'text': message, 'disable_web_page_preview': True}, timeout=20)
+        if resp.status_code == 200 and (resp.json() or {}).get('ok'):
+            return True, '已發送'
+        return False, f'Telegram 回應 {resp.status_code}: {str(resp.text)[:120]}'
+    except Exception as exc:
+        return False, f'發送失敗：{str(exc)[:120]}'
+
+
+def _v1878_candidates(df_db, now=None):
+    """最近 V1878_RECENT_HOURS 小時內建立、仍 Open 的系統注單 (剔除用家下注)。"""
+    now = now or get_hkt_now()
+    if df_db is None or df_db.empty:
+        return pd.DataFrame()
+    d = df_db[df_db['Status'].astype(str) == 'Open']
+    d = d[~_v1877_is_user_bet(d)]
+    if d.empty:
+        return d
+    keep = []
+    for rid, dt in zip(d['ID'].astype(str), d['Date']):
+        t = _v162_follow_record_time(dt, rid)
+        keep.append(t != datetime.min and timedelta(0) <= (now - t) <= timedelta(hours=V1878_RECENT_HOURS))
+    return d[pd.Series(keep, index=d.index)]
+
+
+def _v1878_kickoff(row):
+    """開賽時間 (香港時間)：優先 Tipsme 比賽資料；失敗以記錄時間 + 30 分鐘估算。回傳 (時間, 是否估算)。"""
+    try:
+        mid = str(row.get('Tipsme_Match_ID') or '').strip()
+        if mid and mid.lower() != 'nan':
+            cache = st.session_state.setdefault('_v1878_ko', {})
+            if mid not in cache:
+                cache[mid] = (tipsme_fetch_match_info(str(int(float(mid)))) or {}).get('kickoff')
+            if cache[mid] is not None:
+                return cache[mid], False
+    except Exception:
+        pass
+    t = _v162_follow_record_time(row.get('Date'), row.get('ID'))
+    return (t + timedelta(minutes=30), True) if t != datetime.min else (None, True)
+
+
+def _v1878_tick(df_db=None, send=None):
+    """主裝置每 5 分鐘呼叫。回傳 dict 供狀態顯示。send 可注入 (測試用)。"""
+    send = send or _v1878_send
+    out = {'sent': 0, 'checked': 0, 'msg': ''}
+    if not _v1878_secret('TELEGRAM_BOT_TOKEN'):
+        out['msg'] = '未設定 Token'
+        return out
+    df_db = df_db if df_db is not None else st.session_state.get('df_db')
+    cand = _v1878_candidates(df_db)
+    if cand.empty:
+        return out
+    done = _v1878_already(cand['ID'].astype(str).tolist())
+    cand = cand[~cand['ID'].astype(str).isin(done)]
+    out['checked'] = len(cand)
+    if cand.empty:
+        return out
+    data = _follow_analysis(df_db)
+    if not data:
+        out['msg'] = '規則重建暫時失敗，下次再查'
+        return out
+    states = _follow_rule_states(df_db, cand.copy(), data)
+    now = get_hkt_now()
+    sent_matches = 0
+    qualified_ids, skip_ids = [], []
+    groups = {}
+    for rec in cand.to_dict('records'):
+        rid = str(rec.get('ID'))
+        info = states.get(rid) or {}
+        if not info:
+            continue    # 暫時沒有規則資料：不登記，下次再查 (3 小時窗口內)
+        met, _ = _v1878_conditions(info)
+        if len(met) >= V1878_MIN_MET:
+            groups.setdefault((str(rec.get('Tournament_Name') or ''), str(rec.get('Match') or ''),
+                               str(rec.get('Match_Date') or '')[:10]), []).append({'row': rec, 'info': info})
+        else:
+            skip_ids.append(rid)
+    if skip_ids:
+        _v1878_claim(skip_ids, 'no_match')    # 不符合：登記後不再重複計算
+    for (tourn, match, _md), items in groups.items():
+        if sent_matches >= V1878_MAX_PER_TICK:
+            break
+        ko, est = _v1878_kickoff(items[0]['row'])
+        ids = [str(it['row']['ID']) for it in items]
+        if ko is not None and now > ko + timedelta(minutes=5):
+            _v1878_claim(ids, 'late')
+            continue
+        got = _v1878_claim(ids, 'sent')
+        if not got:
+            continue
+        items = [it for it in items if str(it['row']['ID']) in got]
+        ok, why = send(_v1878_build_message(tourn, match, ko, items, now, est))
+        if ok:
+            out['sent'] += len(items)
+            sent_matches += 1
+        else:
+            _v1878_unclaim(got)    # 發送失敗：取消登記，下次重試
+            out['msg'] = why
+            break
+    st.session_state['_v1878_last'] = {'ts': now.strftime('%m-%d %H:%M'), **out}
+    return out
+
+
+def _v1878_fragment_body():
+    try:
+        if _v162_runner_mode_on() and not _v162_is_runner():
+            return
+        _v1878_tick()
+    except Exception as exc:
+        if _v15_is_control_exc(exc):
+            raise
+        st.session_state['_v1878_last'] = {'ts': get_hkt_now().strftime('%m-%d %H:%M'), 'sent': 0,
+                                           'checked': 0, 'msg': f'提醒檢查出錯：{str(exc)[:100]}'}
+
+
+def _v1878_render_settings():
+    """用家跟投頁頂部的提醒設定／測試 (手機可用)。"""
+    with st.expander("🔔 Telegram 跟投提醒", expanded=False):
+        has_tok = bool(_v1878_secret('TELEGRAM_BOT_TOKEN'))
+        st.caption("條件：樣本 > 100、ROI > 3%、單位盈虧 > 3U、命中率 > 55%，符合任意 2 項或以上即推送。"
+                   "主裝置每 5 分鐘檢查最近 3 小時內建立的系統注單；已提醒的不會重複。")
+        st.write("Token：" + ("✅ 已設定" if has_tok else "❌ 未設定 (在 Streamlit secrets 加入 TELEGRAM_BOT_TOKEN)"))
+        last = st.session_state.get('_v1878_last')
+        if last:
+            st.caption(f"最近檢查 {last.get('ts')}｜已發 {last.get('sent')} 注｜待判斷 {last.get('checked')} 注"
+                       + (f"｜{last.get('msg')}" if last.get('msg') else ''))
+        if st.button("📨 發送測試通知", key="v1878_test", disabled=not has_tok):
+            ok, why = _v1878_send("✅ FB-app 跟投提醒測試：收到這則訊息代表提醒已接通。\n" + V1878_APP_URL)
+            (st.success if ok else st.error)(why)
+
+
 def v1511_render_sched_status():
     """在頁面頂部渲染排程背景檢查 fragment (與 V15.3 遠端進度橫幅同一模式)。"""
     try:
@@ -12518,6 +12851,13 @@ def v1511_render_sched_status():
         _frag(_v1511_sched_body)()
     else:
         _v1511_sched_body()
+    # V18.7.8：Telegram 跟投提醒 (自己的 fragment，每 5 分鐘；不影響排程檢查)
+    try:
+        _fr2 = st.fragment(run_every=300)
+        _fr2(_v1878_fragment_body)()
+    except Exception as _exc78:
+        if _v15_is_control_exc(_exc78):
+            raise
 
 
 def v15_render_auto_panel(df_db):
