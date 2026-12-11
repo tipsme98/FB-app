@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.6'
+FB_APP_RELEASE = 'V18.7.7'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -1328,6 +1328,82 @@ def _v1875_insert_rows(conn, changed, table_name):
     return bad
 
 
+V1877_ARCHIVE_TABLE = 'football_bets_archive'
+
+
+def _v1877_archive_rows(conn, ids):
+    """V18.7.7：刪除注單前把整列 (含巨欄) 以 JSON 永久備份到 football_bets_archive。
+    2026-12-10 一鍵刪除誤刪用家注單時，免費版沒有資料庫備份、Undo 只存在於 session，
+    導致無法原樣復原。此備份跨 session／跨裝置有效；備份失敗不阻擋刪除 (SAVEPOINT 隔離)。"""
+    try:
+        from sqlalchemy import text, bindparam
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return 0
+        sp = conn.begin_nested()
+        try:
+            conn.execute(text(f'CREATE TABLE IF NOT EXISTS public."{V1877_ARCHIVE_TABLE}" '
+                              '("id" TEXT, "archived_at" TEXT, "data" JSONB)'))
+            conn.execute(text(f'ALTER TABLE public."{V1877_ARCHIVE_TABLE}" ENABLE ROW LEVEL SECURITY'))
+            now = get_hkt_now().strftime('%Y-%m-%d %H:%M:%S')
+            n = 0
+            for i in range(0, len(ids), 200):
+                stmt = text(f'INSERT INTO public."{V1877_ARCHIVE_TABLE}" ("id","archived_at","data") '
+                            'SELECT b."ID", :t, to_jsonb(b) FROM public."football_bets" b WHERE b."ID" IN :ids'
+                            ).bindparams(bindparam('ids', expanding=True))
+                n += conn.execute(stmt, {'t': now, 'ids': ids[i:i+200]}).rowcount or 0
+            sp.commit()
+            return n
+        except Exception:
+            sp.rollback()
+            return 0
+    except Exception:
+        return 0
+
+
+def _v1877_list_archive(limit=300):
+    """讀取永久備份清單 (最新優先)；只取摘要欄位，不傳回巨欄。"""
+    from sqlalchemy import text, inspect as _insp
+    engine = _v163_sql_engine()
+    if engine is None:
+        return pd.DataFrame()
+    with engine.connect() as conn:
+        if not _insp(conn).has_table(V1877_ARCHIVE_TABLE, schema='public'):
+            return pd.DataFrame()
+        rows = conn.execute(text(
+            f'SELECT a."id", a."archived_at", a."data"->>\'Date\' AS "Date", a."data"->>\'Match\' AS "Match", '
+            'a."data"->>\'Bet_Type\' AS "Bet_Type", a."data"->>\'Selection\' AS "Selection", '
+            'a."data"->>\'Initial_Line\' AS "Initial_Line", a."data"->>\'Initial_Odds\' AS "Initial_Odds", '
+            'a."data"->>\'User_Stake\' AS "User_Stake", a."data"->>\'Note\' AS "Note", '
+            f'EXISTS (SELECT 1 FROM public."football_bets" b WHERE b."ID"=a."id") AS "exists_now" '
+            f'FROM public."{V1877_ARCHIVE_TABLE}" a ORDER BY a."archived_at" DESC, a."id" LIMIT :n'), {'n': int(limit)}).mappings().all()
+    return pd.DataFrame([dict(r) for r in rows])
+
+
+def _v1877_restore_from_archive(ids):
+    """V18.7.7：由永久備份原樣把注單 (整列含巨欄) 放回主表，並移除墓碑。回傳復原筆數。"""
+    from sqlalchemy import text, bindparam
+    ids = sorted({str(i) for i in ids})
+    if not ids:
+        return 0
+    engine = _v163_sql_engine()
+    if engine is None:
+        raise RuntimeError('未連接資料庫')
+    with engine.begin() as conn:
+        conn.execute(text("SET LOCAL lock_timeout = '25s'"))
+        conn.execute(text('LOCK TABLE public."football_bets" IN SHARE ROW EXCLUSIVE MODE'))
+        stmt = text('INSERT INTO public."football_bets" '
+                    f'SELECT (jsonb_populate_record(NULL::public."football_bets", x.data)).* FROM '
+                    f'(SELECT DISTINCT ON (a."id") a."data" FROM public."{V1877_ARCHIVE_TABLE}" a '
+                    'WHERE a."id" IN :ids ORDER BY a."id", a."archived_at" DESC) x '
+                    'WHERE NOT EXISTS (SELECT 1 FROM public."football_bets" b WHERE b."ID" = x.data->>\'ID\')'
+                    ).bindparams(bindparam('ids', expanding=True))
+        n = conn.execute(stmt, {'ids': ids}).rowcount or 0
+        conn.execute(text(f'DELETE FROM public."{V164_TOMB_TABLE}" WHERE "id" IN :ids'
+                          ).bindparams(bindparam('ids', expanding=True)), {'ids': ids})
+    return int(n)
+
+
 def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
     """主表安全寫入：缺列不是刪除；所有列替換、墓碑及 Undo 同一 PostgreSQL 交易。"""
     try:
@@ -1462,6 +1538,8 @@ def _v1512_save_sql_main(df, table_name, *, delete_ids=(), restore_ids=()):
             if slot_expected is not None:
                 _v18_update_slot_rows(conn, changed)
             else:
+                if deleted:
+                    _v1877_archive_rows(conn, deleted)   # V18.7.7：刪除前先永久備份整列
                 batched(conn, 'DELETE FROM public."football_bets" WHERE "ID" IN :ids', deleted | write_ids)
                 if write_ids:
                     changed = _v1875_clean_frame(changed, _v1875_numeric_columns(conn, table_name))
@@ -2612,7 +2690,7 @@ def verify_db_integrity(df):
     #   加注/對冲，不會被誤報。
     try:
         # 即場注 (ID 以 IP 開頭) 可在不同分鐘合理地多次入同一盤口，不納入重複偵測
-        _pre = d[~d['ID'].astype(str).str.startswith('IP')]
+        _pre = d[~_v1877_is_user_bet(d)]   # V18.7.7：用家下注 (賽前／即場／跟投) 一律不當重複
         _grp = _pre.groupby([_pre['Tournament_Name'].astype(str), _pre['Match'].astype(str),
                              _pre['Match_Date'].astype(str), _pre['Bet_Type'].astype(str),
                              _pre['Selection'].astype(str), _pre['Initial_Line'].astype(str)])
@@ -6972,7 +7050,9 @@ def v11_data_audit(df_db):
 
     # 2) 重複注單
     kcols = ['_m', '_md', 'Bet_Type', 'Selection', 'Initial_Line', 'Initial_Odds']
-    dd = d.copy()
+    # V18.7.7：用家下注 (賽前／即場／跟投) 不是重複注單。它與系統模擬注同比賽同盤口同賠率是
+    # 設計如此 (跟投複製模擬注的盤口及賠率)，以前被當成重複，一鍵刪除會誤刪用家注單。
+    dd = d.loc[~_v1877_is_user_bet(d)].copy()
     for c in ('Initial_Line', 'Initial_Odds'):
         dd[c] = pd.to_numeric(dd[c], errors='coerce').round(3)
     for _, g in dd.groupby(kcols, dropna=False):
@@ -7227,6 +7307,16 @@ def v11_clear_model_caches():
         pass
 
 
+def _v1877_is_user_bet(df):
+    """V18.7.7：用家下注判斷 (賽前注 User_Stake>0、即場注 ID 以 IP 開頭、跟投 Note/ID 尾 F)。
+    回傳與 df 同索引的布林 Series。V11 重複檢查及一鍵刪除一律不碰這些列。"""
+    idx = df.index
+    ids = df['ID'].astype(str) if 'ID' in df.columns else pd.Series('', index=idx)
+    note = df['Note'].astype(str).str.strip() if 'Note' in df.columns else pd.Series('', index=idx)
+    stake = pd.to_numeric(df['User_Stake'], errors='coerce').fillna(0) if 'User_Stake' in df.columns else pd.Series(0, index=idx)
+    return (stake > 0) | ids.str.startswith('IP') | ids.str.endswith('F') | (note == '用家跟投')
+
+
 def _v11_commit_db(df_new, msg, undo_rows=None):
     df_new = enforce_columns(df_new.reset_index(drop=True), DB_COLUMNS)
     delete_ids = undo_rows['ID'].astype(str).tolist() if undo_rows is not None and len(undo_rows) else []
@@ -7317,11 +7407,13 @@ def render_v11_data_quality():
         st.markdown("**② 刪除重複注單**")
         dup = issues[issues['類別'] == '重複注單'] if not issues.empty else issues
         opts = []
+        _user_ids = set(df_db.loc[_v1877_is_user_bet(df_db), 'ID'].astype(str))
         for s in dup.get('注單ID', pd.Series(dtype=str)):
-            ids_ = [i.strip() for i in str(s).split(',') if i.strip()]
+            ids_ = [i.strip() for i in str(s).split(',') if i.strip() and i.strip() not in _user_ids]
             opts.extend(ids_[1:])
         sel = st.multiselect("選擇要刪除的重複注單 (預設保留每組第一張)", opts, default=opts, key="v11_dup_sel")
         if st.button("🗑 刪除選中的重複注單", key="v11_fix_dup", use_container_width=True, disabled=not sel):
+            sel = [i for i in sel if i not in _user_ids]   # V18.7.7：保險，永不刪除用家注單
             rows = df_db[df_db['ID'].astype(str).isin(sel)]
             _v11_commit_db(df_db[~df_db['ID'].astype(str).isin(sel)], f"✅ 已刪除 {len(rows)} 張重複注單 (可在數據清理與還原中復原)", undo_rows=rows)
     f3, f4 = st.columns(2)
@@ -8438,6 +8530,36 @@ def preview_db_dialog(df_db, df_cap, db_file, capital_file, db_table, cap_table)
                 st.session_state.undo_stack.pop(real_idx)
                 st.toast(f"✅ 已成功復原刪除操作。系統資金池已自動重構。", icon="↩️")
                 st.rerun()
+
+        st.divider()
+        st.subheader("3. 🗄 永久備份還原 (跨裝置、重開頁面仍有效)")
+        st.caption("V18.7.7 起，每次刪除注單前都會把整列備份到資料庫。即使 Undo 已消失 (重開頁面／換裝置)，"
+                   "仍可在這裡原樣復原，包括注碼、賠率走勢等全部欄位。")
+        with st.expander("查看並復原已備份的刪除注單", expanded=False):
+            try:
+                _arc = _v1877_list_archive()
+            except Exception as _e:
+                _arc = pd.DataFrame()
+                st.warning(f"讀取備份失敗：{str(_e)[:120]}")
+            if _arc.empty:
+                st.info("目前沒有永久備份的刪除注單。")
+            else:
+                _arc = _arc[~_arc['exists_now'].astype(bool)]
+                if _arc.empty:
+                    st.info("備份中的注單都已在主表內，無需復原。")
+                else:
+                    _arc_opts = [f"{r.id} | {r.Match} | {r.Bet_Type} {r.Selection} {r.Initial_Line} @{r.Initial_Odds}"
+                                 f" | 注碼 {r.User_Stake} | 刪於 {r.archived_at}" for r in _arc.itertuples()]
+                    _arc_sel = st.multiselect("選擇要復原的注單", _arc_opts, key="v1877_arc_sel")
+                    if st.button("↩️ 復原所選注單", key="v1877_arc_go", disabled=not _arc_sel):
+                        try:
+                            _n = _v1877_restore_from_archive([x.split(" | ")[0] for x in _arc_sel])
+                            _v161_refresh_db_from_sql()
+                            v14_clear_model_caches()
+                            st.toast(f"✅ 已由永久備份復原 {_n} 筆注單", icon="↩️")
+                            st.rerun()
+                        except Exception as _e:
+                            st.error(f"復原失敗：{str(_e)[:160]}")
 
 def parse_dt_for_comparison(dt_str, fallback_idx, fmt=None, ref=None):
     """解析日期時間字串用於版本最新比對 (V10：支援 日-月 / 月-日 自動判斷)，若無有效時間則以 fallback_idx 為準"""
@@ -12287,8 +12409,25 @@ def v162_render_follow_tab():
                 _stk = _cc2.number_input("你的注碼 ($)", min_value=0.0, max_value=1000000.0,
                                          value=_follow_default_stake(_bt), step=10.0,
                                          key=f"v187_stk_{_i}_{_bid}")
+                # V18.7.7：預設沿用系統模擬注的賽前盤口及賠率；即場下注可勾選自訂，手動輸入實際
+                # 盤口線及賠率。跟投只記錄在新的一列 (Note=用家跟投)，不改動系統模擬注、不入學習。
+                _cu_line, _cu_odds = None, None
+                if _ck:
+                    _cu = st.checkbox("即場／自訂盤口及賠率", key=f"v1877_cu_{_i}_{_bid}", value=False,
+                                      help="預設為系統模擬注的賽前盤口及賠率；即場下注時勾選並輸入實際盤口線及賠率。"
+                                           "只記錄在你的跟投注單，不影響系統模擬注，也不用作系統學習。")
+                    if _cu:
+                        _lc, _oc = st.columns(2)
+                        _l0 = pd.to_numeric(_line, errors='coerce')
+                        _o0 = pd.to_numeric(_odds, errors='coerce')
+                        if pd.notna(_l0):
+                            _cu_line = _lc.number_input("實際盤口線", value=float(_l0), step=0.25, format="%.2f",
+                                                        key=f"v1877_cl_{_i}_{_bid}")
+                        _cu_odds = _oc.number_input("實際賠率", min_value=1.01, max_value=1000.0,
+                                                    value=float(_o0) if pd.notna(_o0) and float(_o0) > 1 else 1.90,
+                                                    step=0.01, format="%.2f", key=f"v1877_co_{_i}_{_bid}")
                 if _ck and float(_stk or 0) > 0:
-                    _picks.append((_bid, float(_stk)))
+                    _picks.append((_bid, float(_stk), _cu_line, _cu_odds))
             if st.button("✅ 寫入用家跟投注單", key=f"v162_go_{_md}_{_match}", use_container_width=True):
                 if not _picks:
                     st.warning("請先勾選注項並輸入大於 0 的注碼。")
@@ -12300,7 +12439,7 @@ def v162_render_follow_tab():
                         pass
                     _dfw = st.session_state.get('df_db')
                     _new_recs = []
-                    for _rid, _stk in _picks:
+                    for _rid, _stk, _cu_line, _cu_odds in _picks:
                         try:
                             _src = _dfw[_dfw['ID'] == _rid] if _dfw is not None else pd.DataFrame()
                             if _src.empty:
@@ -12308,7 +12447,12 @@ def v162_render_follow_tab():
                                 _skip_msg.append(f"{_rid} 找不到")
                                 continue
                             _rec = dict(_src.iloc[0])
-                            # 重複檢查：同一場同盤口同選項同線已有用家跟投注 → 跳過
+                            # V18.7.7：即場自訂盤口／賠率只寫入新列，來源模擬注 (_src) 不會被修改
+                            if _cu_line is not None:
+                                _rec['Initial_Line'] = float(_cu_line)
+                            if _cu_odds is not None:
+                                _rec['Initial_Odds'] = float(_cu_odds)
+                            # 重複檢查：同一場同盤口同選項同線同賠率已有用家跟投注 → 跳過
                             _dup = None
                             try:
                                 _dup = _dfw[(_dfw['Note'].astype(str).str.strip() == V162_USER_BET_NOTE) &
@@ -12318,7 +12462,9 @@ def v162_render_follow_tab():
                                             (_dfw['Bet_Type'].astype(str) == str(_rec.get('Bet_Type') or '')) &
                                             (_dfw['Selection'].astype(str) == str(_rec.get('Selection') or '')) &
                                             ((pd.to_numeric(_dfw['Initial_Line'], errors='coerce') -
-                                              float(_rec.get('Initial_Line') or 0)).abs() < 1e-6)]
+                                              float(_rec.get('Initial_Line') or 0)).abs() < 1e-6) &
+                                            ((pd.to_numeric(_dfw['Initial_Odds'], errors='coerce') -
+                                              float(_rec.get('Initial_Odds') or 0)).abs() < 1e-6)]
                             except Exception:
                                 _dup = None
                             if _dup is not None and not _dup.empty:
