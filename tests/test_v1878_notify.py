@@ -148,7 +148,7 @@ class Wiring(unittest.TestCase):
     def test_hooks(self):
         self.assertIn("_fr2(_v1878_fragment_body)()", SOURCE)
         self.assertIn("_v1878_render_settings()", SOURCE)
-        self.assertIn("FB_APP_RELEASE = 'V18.7.9'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.10'", SOURCE)
         self.assertNotIn("TELEGRAM_BOT_TOKEN = '", SOURCE)   # 不得把 token 寫進程式碼
 
 

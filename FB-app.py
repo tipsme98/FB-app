@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.9'
+FB_APP_RELEASE = 'V18.7.10'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -12777,8 +12777,15 @@ def _v1878_beat(out):
 
 def _v1878_tick(df_db=None, send=None):
     """主裝置每 5 分鐘呼叫。回傳 dict 供狀態顯示。send 可注入 (測試用)。
-    V18.7.9：結果寫入 `__tick__` 心跳，靜默失敗可追查。"""
-    out = _v1878_tick_core(df_db, send)
+    V18.7.9：結果寫入 `__tick__` 心跳，靜默失敗可追查。
+    V18.7.10：核心拋錯也照樣寫心跳並記下原因，不會再無聲消失。"""
+    try:
+        out = _v1878_tick_core(df_db, send)
+    except Exception as exc:
+        if _v15_is_control_exc(exc):
+            raise
+        out = {'sent': 0, 'checked': 0,
+               'msg': f'檢查出錯：{type(exc).__name__}: {str(exc)[:160]}'}
     _v1878_beat(out)
     return out
 
@@ -12802,7 +12809,13 @@ def _v1878_tick_core(df_db=None, send=None):
     if not data:
         out['msg'] = '規則重建暫時失敗，下次再查'
         return out
-    states = _follow_rule_states(df_db, cand.copy(), data)
+    try:
+        states = _follow_rule_states(df_db, cand.copy(), data)
+    except Exception as exc:
+        if _v15_is_control_exc(exc):
+            raise
+        out['msg'] = f'看盤規則對照失敗：{type(exc).__name__}: {str(exc)[:140]}'
+        return out
     now = get_hkt_now()
     sent_matches = 0
     qualified_ids, skip_ids = [], []
@@ -12856,6 +12869,36 @@ def _v1878_fragment_body():
                                            'checked': 0, 'msg': f'提醒檢查出錯：{str(exc)[:100]}'}
 
 
+def _v1878_beat_read():
+    """V18.7.10：讀取主分頁寫入的 `__tick__` 心跳 (時間, dict)；60 秒 session 快取。"""
+    try:
+        box = st.session_state.get('_v1878_beat_box')
+        if box and (get_hkt_now().timestamp() - box.get('ts', 0)) < 60:
+            return box.get('val')
+    except Exception:
+        pass
+    val = None
+    try:
+        from sqlalchemy import text
+        eng = _v1878_engine()
+        if eng is not None:
+            with eng.begin() as conn:
+                r = conn.execute(text(f'SELECT "sent_at","state" FROM public."{V1878_NOTIFY_TABLE}" '
+                                      "WHERE \"id\"='__tick__'")).first()
+            if r and r[0]:
+                try:
+                    val = (datetime.fromisoformat(str(r[0])), json.loads(str(r[1] or '{}')))
+                except Exception:
+                    val = (datetime.fromisoformat(str(r[0])), {})
+    except Exception:
+        val = None
+    try:
+        st.session_state['_v1878_beat_box'] = {'ts': get_hkt_now().timestamp(), 'val': val}
+    except Exception:
+        pass
+    return val
+
+
 def _v1878_render_settings():
     """用家跟投頁頂部的提醒設定／測試 (手機可用)。"""
     with st.expander("🔔 Telegram 跟投提醒", expanded=False):
@@ -12867,6 +12910,25 @@ def _v1878_render_settings():
         if last:
             st.caption(f"最近檢查 {last.get('ts')}｜已發 {last.get('sent')} 注｜待判斷 {last.get('checked')} 注"
                        + (f"｜{last.get('msg')}" if last.get('msg') else ''))
+        beat = _v1878_beat_read()
+        if beat:
+            _bt, _info = beat
+            try:
+                _mins = int((get_hkt_now() - _bt).total_seconds() // 60)
+            except Exception:
+                _mins = None
+            _txt = (f"主分頁上次檢查 {_bt.strftime('%m-%d %H:%M')}"
+                    + (f"（{_mins} 分鐘前）" if _mins is not None and _mins >= 0 else "")
+                    + f"｜待判斷 {_info.get('checked', 0)} 注｜已發 {_info.get('sent', 0)} 注"
+                    + (f"｜{_info.get('msg')}" if _info.get('msg') else ""))
+            if _mins is not None and _mins > 15:
+                st.warning("提醒檢查已停止 " + str(_mins) + " 分鐘 — 主分頁未運行："
+                           "請用帶 `?runner=1` 的網址開啟主分頁，並保持分頁及電腦不休眠。")
+                st.caption(_txt)
+            else:
+                st.caption(_txt)
+        else:
+            st.caption("尚未收到主分頁的檢查記錄 — 請確認主分頁已用帶 `?runner=1` 的網址開啟。")
         if st.button("📨 發送測試通知", key="v1878_test", disabled=not has_tok):
             ok, why = _v1878_send("✅ FB-app 跟投提醒測試：收到這則訊息代表提醒已接通。\n" + V1878_APP_URL)
             (st.success if ok else st.error)(why)
