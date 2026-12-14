@@ -2,7 +2,7 @@
 import ast
 import re
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,8 +11,8 @@ import pandas as pd
 APP = Path(__file__).resolve().parents[1] / "FB-app.py"
 SOURCE = APP.read_text(encoding="utf-8")
 NAMES = {'_v1878_conditions', '_v1878_fmt_stake', '_v1878_build_message', '_v1878_candidates',
-         '_v1878_kickoff', '_v1878_tick', '_v1878_tick_core', '_v1878_beat', '_v1877_is_user_bet',
-         '_follow_rule_line', '_v162_follow_record_time'}
+         '_v1878_kickoff', '_v1878_tick', '_v1878_tick_core', '_v1878_beat', '_v1878_hkt_naive',
+         '_v1877_is_user_bet', '_follow_rule_line', '_v162_follow_record_time'}
 CONSTS = {'V1878_RULES', 'V1878_MIN_MET', 'V1878_RECENT_HOURS', 'V1878_MAX_PER_TICK', 'V1878_APP_URL',
           'V1878_TG_USERNAME', 'V1878_NOTIFY_TABLE'}
 NOW = datetime(2026, 12, 11, 20, 0)
@@ -72,12 +72,15 @@ class Message(unittest.TestCase):
 
 class Candidates(unittest.TestCase):
     def test_filter(self):
-        ns = load()
+        ns = load(HKT=timezone(timedelta(hours=8)))
         df = pd.DataFrame([bet('B1'), bet('B2F', Note='用家跟投', User_Stake=200),
                            bet('B3', Date='2026-12-11 10:00'), bet('B4', Status='Settled'),
                            bet('IP5', Bet_Type='讓球 (即場)', User_Stake=100)])
         got = ns['_v1878_candidates'](df, NOW)
         self.assertEqual(list(got['ID']), ['B1'])
+        # V18.7.11：主程式 get_hkt_now() 是 aware (UTC+8)，相減不可再拋 TypeError
+        aware = datetime(2026, 12, 11, 20, 0, tzinfo=timezone(timedelta(hours=8)))
+        self.assertEqual(list(ns['_v1878_candidates'](df, aware)['ID']), ['B1'])
 
 
 class Tick(unittest.TestCase):
@@ -148,7 +151,7 @@ class Wiring(unittest.TestCase):
     def test_hooks(self):
         self.assertIn("_fr2(_v1878_fragment_body)()", SOURCE)
         self.assertIn("_v1878_render_settings()", SOURCE)
-        self.assertIn("FB_APP_RELEASE = 'V18.7.10'", SOURCE)
+        self.assertIn("FB_APP_RELEASE = 'V18.7.11'", SOURCE)
         self.assertNotIn("TELEGRAM_BOT_TOKEN = '", SOURCE)   # 不得把 token 寫進程式碼
 
 

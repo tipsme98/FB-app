@@ -1,5 +1,38 @@
 # FB-app 項目交接手冊
 
+## 2026-12-14｜V18.7.11 修復 TypeError：aware 與 naive 時間相減（提醒一直無法發送的真正原因）
+
+處理帳戶：**tipsme98+02@gmail.com**。V18.7.10 部署、主分頁以 `?runner=1` 重載後，心跳即出現並抓到錯誤：
+
+`2026-12-14 10:41:47｜{"checked":0,"sent":0,"msg":"檢查出錯：TypeError: can't subtract offset-naive and offset-aware datetimes"}`
+
+### 根因
+
+- `get_hkt_now()` 回傳 **aware** 時間（`datetime.now(timezone(timedelta(hours=8)))`）。
+- 注單記錄時間由 `_v162_follow_record_time` 解析 `Date` 字串，回傳 **naive** 時間。
+- `_v1878_candidates` 的 `now - t` 因此必然拋 TypeError；只要當時有未結算注單（幾乎任何時間都有），整個檢查就在寫任何記錄之前結束。
+- 這解釋了全部現象：V18.7.8／V18.7.9 期間 `football_notify_log` 幾乎沒有任何注單記錄（只有一次 `checked 0` 的心跳，因為當時沒有候選注單，未執行到相減）；條件達標也永遠收不到通知。與手機／分頁無關。
+
+### 改動（FB-app.py）
+
+1. 新增 `_v1878_hkt_naive(value)`：aware 先 `astimezone(HKT)` 再去 `tzinfo`；naive 原樣。時區不一致一律經此轉換。
+2. 套用位置：`_v1878_candidates` 的 now、`_v1878_kickoff` 的 Tipsme 開賽時間、`_v1878_tick_core` 的 now、`_v1878_build_message` 的 now 與 kickoff、`_v1878_beat_read` 的心跳時間差。
+3. `FB_APP_RELEASE = 'V18.7.11'`；各 `tests/test_v18*.py` 版本斷言同步更新。
+4. `tests/test_v1878_notify.py`：新增回歸測試 — 以 aware（UTC+8）now 呼叫 `_v1878_candidates` 必須正常返回且不拋錯；`load()` 可覆寫 HKT 以模擬正式站時區。
+
+### 驗證
+
+- `python3 -m unittest tests.test_v1878_notify`：9 項全過（含新回歸測試）。
+- v1871／v1872／v1873／v1877／v1878 共 44 項全過。未做真實 Telegram 發送（沙盒無 Token）。
+
+### 部署後預期
+
+主分頁重載後，心跳應每 5 分鐘更新，`checked` 為當時 3 小時內的系統注單數；符合條件（四項中任意 2 項）就會實際推送 Telegram。若仍有錯誤，心跳的 `msg` 會直接寫明原因。
+
+### 回滾
+
+FB-app.py 還原到 V18.7.10（commit 294e6b7）。
+
 ## 2026-12-14｜V18.7.10 提醒檢查每次必寫心跳、錯誤原因可見、跟投頁顯示主分頁上次檢查
 
 處理帳戶：**tipsme98+02@gmail.com**。用家問「提醒是否應該接通主分頁」，並指測試通知是手機分頁發出、手機不會長開，所以一直收不到通知。

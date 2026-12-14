@@ -37,7 +37,7 @@ import fb_app_profitable_rules as pr
 # V16.4.11：自動分析及入庫只讀本批次已核對的快照，不讀手動表單的 widget。
 # V16.4.12：排程以有效日期及正式庫核對確認完成，不把缺值或掃描結束當成功。
 # V18：香港固定時段可各自啟用，沿用既有結算；原每日排程及歷史補建保留。
-FB_APP_RELEASE = 'V18.7.10'
+FB_APP_RELEASE = 'V18.7.11'
 # V18.4.0（2026-11-30，Perplexity 接手）：兩層讀取 — 主表預設只讀核心 61 欄
 # (約 1.9 MB)，八個 JSON 巨欄 (共 82.6 MB) 只在真正需要時按場／按表補回；
 # 每列 Odds_History 的 md5 由 SQL 計算 (約 172 KB)，指紋比對與舊版等價。
@@ -12534,6 +12534,17 @@ V1878_TG_USERNAME = 'immutant8'
 V1878_APP_URL = 'https://fb-app-bal47e3apytjeacku5g86t.streamlit.app/?tab=2'
 
 
+def _v1878_hkt_naive(value):
+    """V18.7.11：時區一致化。aware 先轉香港時間再去掉 tzinfo；naive 原樣回傳。
+    get_hkt_now() 是 aware (UTC+8)，注單記錄時間是 naive，直接相減會 TypeError。"""
+    try:
+        if value is not None and getattr(value, 'tzinfo', None) is not None:
+            return value.astimezone(HKT).replace(tzinfo=None)
+    except Exception:
+        pass
+    return value
+
+
 def _v1878_conditions(info):
     """回傳 (符合的條件名稱列表, 明細列表[(名稱, 數值字串, 是否符合)])；缺值視為不符合。"""
     met, detail = [], []
@@ -12559,7 +12570,8 @@ def _v1878_fmt_stake(x):
 
 def _v1878_build_message(tournament, match, kickoff, items, now=None, kickoff_est=False):
     """純文字訊息 (不用 Markdown，免跳脫問題)。items: [{'row': dict, 'info': dict}]"""
-    now = now or get_hkt_now()
+    now = _v1878_hkt_naive(now or get_hkt_now())
+    kickoff = _v1878_hkt_naive(kickoff)
     lines = [f"⚽ 跟投提醒｜{tournament}", str(match)]
     if kickoff is not None:
         mins = int((kickoff - now).total_seconds() // 60)
@@ -12724,7 +12736,7 @@ def _v1878_send(message):
 
 def _v1878_candidates(df_db, now=None):
     """最近 V1878_RECENT_HOURS 小時內建立、仍 Open 的系統注單 (剔除用家下注)。"""
-    now = now or get_hkt_now()
+    now = _v1878_hkt_naive(now or get_hkt_now())
     if df_db is None or df_db.empty:
         return pd.DataFrame()
     d = df_db[df_db['Status'].astype(str) == 'Open']
@@ -12747,7 +12759,7 @@ def _v1878_kickoff(row):
             if mid not in cache:
                 cache[mid] = (tipsme_fetch_match_info(str(int(float(mid)))) or {}).get('kickoff')
             if cache[mid] is not None:
-                return cache[mid], False
+                return _v1878_hkt_naive(cache[mid]), False
     except Exception:
         pass
     t = _v162_follow_record_time(row.get('Date'), row.get('ID'))
@@ -12816,7 +12828,7 @@ def _v1878_tick_core(df_db=None, send=None):
             raise
         out['msg'] = f'看盤規則對照失敗：{type(exc).__name__}: {str(exc)[:140]}'
         return out
-    now = get_hkt_now()
+    now = _v1878_hkt_naive(get_hkt_now())
     sent_matches = 0
     qualified_ids, skip_ids = [], []
     groups = {}
@@ -12914,7 +12926,7 @@ def _v1878_render_settings():
         if beat:
             _bt, _info = beat
             try:
-                _mins = int((get_hkt_now() - _bt).total_seconds() // 60)
+                _mins = int((_v1878_hkt_naive(get_hkt_now()) - _bt).total_seconds() // 60)
             except Exception:
                 _mins = None
             _txt = (f"主分頁上次檢查 {_bt.strftime('%m-%d %H:%M')}"
