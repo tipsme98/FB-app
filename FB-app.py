@@ -6046,14 +6046,59 @@ def _profitable_metrics(summary):
     }]), hide_index=True)
 
 
+@st.cache_data(max_entries=8, show_spinner=False)
+def _profitable_rule_view(df):
+    """Four-class labels and historical odds ceiling for every rule (read-only)."""
+    D = _profitable_design(df)
+    if D.empty:
+        return {}, {}
+    coef = v10_fit_resid(D)
+    D = v10_apply_resid(D, coef)
+    names, M = v10_rule_matrix(D)
+    hist = pr.historical(D, M, names)
+    ci = pr.rule_ci(D, M, names)
+    cats = {k: pr.rule_category(v, ci.get(k)) for k, v in hist.items()}
+    ret = D['ret'].to_numpy(float)
+    odds = D['odds'].to_numpy(float)
+    valid = np.isfinite(ret) & (odds > 1)
+    bt = D['bet_type'].to_numpy()
+    ceiling = {}
+    for market in pr.MARKETS:
+        sub = valid & (bt == market)
+        if not sub.any():
+            continue
+        col_max = np.where(M[sub], odds[sub][:, None], -np.inf).max(axis=0)
+        for j, name in enumerate(names):
+            if np.isfinite(col_max[j]):
+                ceiling[(market, name)] = float(col_max[j])
+    return cats, ceiling
+
+
+def _profitable_merge_days(days, markets):
+    out = {}
+    for m in markets:
+        for d, v in (days or {}).get(m, {}).items():
+            out[d] = out.get(d, 0) + v
+    return out
+
+
+def _profitable_merge_sign(days, markets, group):
+    out = {}
+    for m in markets:
+        for d, v in (((days or {}).get(m) or {}).get(group) or {}).items():
+            out[d] = out.get(d, 0) + v
+    return out
+
+
 def _profitable_show(df):
     st.subheader('看盤規則盈虧')
-    scope = st.selectbox('看盤規則盈虧範圍', ('總體', *pr.MARKETS), key='profitable_scope_v2')
-    st.info('全部看盤研究、獨立 $0 候選模擬及反向研究分開。現有實注、注碼及熔斷不變。')
+    _picked = st.multiselect('看盤規則盈虧範圍（可多選；不選等於總體）', pr.MARKETS,
+                             default=[], key='profitable_scope_v3')
+    _markets = tuple(_picked) or tuple(pr.MARKETS)
+    st.info('全部看盤研究與反向研究分開。現有實注、注碼及熔斷不變。')
     st.caption('預設日期區間由 2026-11-24 起至資料最新一日，可自行改動後再按「計算歷史候選規則」。')
     st.caption('首次及重入：歷史樣本 >100、ROI >3%、命中 >55%，三項必須同時符合；任一項跌穿即移出（不再等累計 ROI 轉負）。'
                '命中為贏半或以上，走盤留在分母。最低參考價按完整／半盤盈虧換算，並非未來盈利保證。')
-    _paper_on = _profitable_paper_enabled()
     _bounds = _profitable_date_bounds(df)
     _win = None
     if _bounds:
@@ -6062,45 +6107,90 @@ def _profitable_show(df):
     if st.button('計算歷史候選規則', key='profitable_history_v1'):
         try:
             _d1, _d2 = (pd.Timestamp(_win[0]), pd.Timestamp(_win[1])) if _bounds and _win else (None, None)
-            st.session_state['_profitable_report_v2'] = (
-                _profitable_report(_profitable_history_input(df), _d1, _d2), (_d1, _d2))
+            st.session_state['_profitable_report_v3'] = (
+                _profitable_report(_profitable_history_input(df), _d1, _d2),
+                _profitable_rule_view(_profitable_history_input(df)), (_d1, _d2))
         except Exception:
-            st.session_state['_profitable_report_v2'] = (None, None), None
-    if '_profitable_report_v2' in st.session_state:
-        (hist, report), _loaded_win = st.session_state['_profitable_report_v2']
+            st.session_state['_profitable_report_v3'] = (None, None), None
+    if '_profitable_report_v3' in st.session_state:
+        (_report_pair, _rule_view), _loaded_win = st.session_state['_profitable_report_v3']
+        hist, report = _report_pair if _report_pair else (None, None)
+        _cats_map, _odds_max = _rule_view if _rule_view else ({}, {})
+        _days = (report or {}).get('days') or {}
         if report is not None:
             st.markdown('#### 全部規則樣本外盈虧')
             if _loaded_win and _loaded_win[0] is not None:
                 st.caption(f'已載入日期區間：{_loaded_win[0]:%Y-%m-%d} 至 {_loaded_win[1]:%Y-%m-%d}'
                            '（香港時間；改日期後需再按「計算歷史候選規則」更新）。')
-            _stat_pick = st.selectbox('規則樣本外盈虧', ('全部', *pr.STATUS), key='profitable_status_v1')
-            _summary = (report['all'][scope] if _stat_pick == '全部'
-                        else report.get('by_status', {}).get(scope, {}).get(_stat_pick))
-            if _summary and _summary.get('n'):
-                _profitable_metrics(_summary)
+            if not _days:
+                st.warning('此報告未含逐條規則明細，請重新按「計算歷史候選規則」。')
             else:
-                st.info('所選狀態在此範圍沒有樣本；不代表 ROI 為 0。')
-            st.caption('每張樣本外注單只歸一條規則：候選優先，其次歷史樣本較多、ROI 較高、名稱排序；'
-                       '同一張注不再被多條規則重複計算，三個狀態因此互不重疊並合計為全部。'
-                       '這不是實注、候選旁表或單一投組。日期區間只限制樣本外評估日，訓練仍只用每折之前資料。'
-                       '按周叢集重抽樣估 95% 區間；以區間內有注的比賽日分前後兩半，同日不拆開。')
+                _pick_cats = st.multiselect('規則分類（可多選；不選等於四類全部）', pr.CATEGORIES,
+                                            default=[], key='profitable_cats_v1')
+                _sel_cats = tuple(_pick_cats) or pr.CATEGORIES
+                _rows, _merged = [], {}
+                for (m, name), daymap in sorted(((report.get('days') or {}).get('rule') or {}).items()):
+                    if m not in _markets:
+                        continue
+                    _cat = _cats_map.get((m, name)) or pr.rule_category(hist.get((m, name)), None)
+                    if _cat not in _sel_cats:
+                        continue
+                    s = pr._daily_summary(daymap)
+                    if not s.get('n'):
+                        continue
+                    for d, v in daymap.items():
+                        _merged[d] = _merged.get(d, 0) + v
+                    h = hist.get((m, name)) or {}
+                    ci = s.get('ci')
+                    _rows.append({
+                        '盤口': m, '看盤規則': name, '分類': _cat, '樣本外注數': s['n'],
+                        'ROI': s['roi'], '前半段ROI': s['first'], '後半段ROI': s['second'],
+                        '95%誤差範圍': f'{ci[0]:+.2%} 至 {ci[1]:+.2%}' if ci else '無估計',
+                        '單位盈虧': s['net'], '命中率': s['hit'], '平均賠率': h.get('avg'),
+                        '最低參考價': h.get('floor'), '最高參考價': _odds_max.get((m, name)),
+                    })
+                st.caption('合併結果（所選分類全部注單相加）' + ('' if _pick_cats else '：四類全部'))
+                _combined = pr._daily_summary(_merged) if _merged else None
+                if _combined and _combined.get('n'):
+                    _profitable_metrics(_combined)
+                else:
+                    st.info('所選範圍及分類沒有樣本外注單；不代表 ROI 為 0。')
+                if _rows:
+                    _view = pd.DataFrame(_rows).sort_values(['單位盈虧'], ascending=False)
+                    st.dataframe(_view, hide_index=True, column_config={
+                        col: st.column_config.NumberColumn(format='percent')
+                        for col in ('ROI', '前半段ROI', '後半段ROI', '命中率')})
+                    st.download_button('下載全部規則樣本外盈虧',
+                                       _view.to_csv(index=False).encode('utf-8-sig'),
+                                       'profitable-rules-oos.csv', 'text/csv',
+                                       key='profitable_rules_export_v1')
+                st.caption('分類按全部歷史資料的每周叢集穩健 95% 區間判定：確認盈利＝樣本≥800、ROI≥+5% 且區間下界>0；'
+                           '確認虧損＝樣本≥400 且區間上界<0；盈利候選＝樣本≥400、ROI>0 但區間橫跨 0；'
+                           '其餘（含樣本<400）為方向待定。只有被歸屬到注單的規則會列出。')
+                st.caption('每張樣本外注單只歸一條規則：候選優先，其次歷史樣本較多、ROI 較高、名稱排序；'
+                           '同一張注不再被多條規則重複計算，各分類因此互不重疊並合計為全部。'
+                           '這不是實注、候選旁表或單一投組。日期區間只限制樣本外評估日，訓練仍只用每折之前資料。'
+                           '按周叢集重抽樣估 95% 區間；以區間內有注的比賽日分前後兩半，同日不拆開。')
             with st.expander('反向盈虧對照（只讀研究，不自動下注）'):
                 st.caption('每段只以較早資料選歷史樣本 >40、ROI <−10%、命中率 <40% 的規則；'
                            '逐筆以同盤對家的賠率、盤線及正式結算口徑重算，非把原盈虧改符號。'
                            '同規則兩邊都觸發則跳過。這是歷史對照，不寫下注單、旁表或實注。')
                 _sign = st.radio('反向盈虧對照', ('總體', '反向單位盈虧>0', '反向單位盈虧<0'),
                                  horizontal=True, key='profitable_reverse_sign_v1')
-                if _sign == '總體':
-                    _rev = report['reverse'][scope]
+                if not _days:
+                    st.info('此報告未含明細，請重新計算。')
+                elif _sign == '總體':
+                    _rev = pr._daily_summary(_profitable_merge_days(_days.get('reverse'), _markets))
                 else:
-                    _rev = report.get('reverse_sign', {}).get(scope, {}).get(
-                        'positive' if '>0' in _sign else 'negative')
+                    _group = 'positive' if '>0' in _sign else 'negative'
+                    _rev = pr._daily_summary(
+                        _profitable_merge_sign(_days.get('reverse_sign'), _markets, _group))
                 if _rev and _rev.get('n'):
                     _profitable_metrics(_rev)
                 else:
                     st.info('此分組在這個範圍沒有樣本；不代表 ROI 為 0。')
                 st.caption('正／負分組按每條規則在整段研究的反向單位盈虧劃分；零盈虧不歸入任何一組。')
-                reverse = [r for r in report['reverse_rules'] if scope == '總體' or r['market'] == scope]
+                reverse = [r for r in report['reverse_rules'] if r['market'] in _markets]
                 if reverse:
                     view = pd.DataFrame([{
                         '盤口': r['market'], '看盤規則': r['rule'], '樣本外注數': r['opposite']['n'],
@@ -6113,7 +6203,7 @@ def _profitable_show(df):
                     st.download_button('下載反向盈虧對照', view.to_csv(index=False).encode('utf-8-sig'),
                                        'reverse-odds-research.csv', 'text/csv', key='profitable_reverse_export_v2')
                     detail = pd.DataFrame([r for r in report['reverse_detail']
-                                           if scope == '總體' or r['market'] == scope])
+                                           if r['market'] in _markets])
                     if not detail.empty:
                         st.download_button('下載逐筆反向模擬盈虧', detail.to_csv(index=False).encode('utf-8-sig'),
                                            'reverse-odds-research-detail.csv', 'text/csv',
@@ -6121,13 +6211,13 @@ def _profitable_show(df):
                 st.markdown('##### 弱規則：樣本 >40、賠率 ≥1.8、ROI <−10%、命中率 <40%')
                 st.caption('在同一時間折分內，只以較早資料同時符合四項條件的規則；顯示其後樣本外的原向及反向表現。'
                            '賠率取該規則歷史平均賠率。這是研究對照，不是入選或下注條件。')
-                _weak = report.get('weak', {}).get(scope)
+                _weak = (pr._daily_summary(_profitable_merge_days(_days.get('weak'), _markets))
+                         if _days else None)
                 if _weak and _weak.get('n'):
                     _profitable_metrics(_weak)
                 else:
                     st.info('此範圍沒有同時符合四項條件的樣本外規則。')
-                _weak_rules = [r for r in report.get('weak_rules', [])
-                               if scope == '總體' or r['market'] == scope]
+                _weak_rules = [r for r in report.get('weak_rules', []) if r['market'] in _markets]
                 if _weak_rules:
                     _wview = pd.DataFrame([{
                         '盤口': r['market'], '看盤規則': r['rule'], '歷史樣本': r['sample'],
@@ -6142,7 +6232,7 @@ def _profitable_show(df):
                                        'weak-rule-research.csv', 'text/csv', key='profitable_weak_export_v1')
         st.markdown('#### 歷史候選規則')
         if hist:
-            shown = sorted((x for x in hist.items() if scope == '總體' or x[0][0] == scope),
+            shown = sorted((x for x in hist.items() if x[0][0] in _markets),
                            key=lambda x: (not x[1]['active'], -x[1]['roi'], x[0]))
             view = pd.DataFrame([{
                 '盤口': bt, '看盤規則': name, '歷史樣本': r['n'],
@@ -6161,77 +6251,6 @@ def _profitable_show(df):
         else:
             st.error('歷史候選計算未完成；未把失敗當成沒有達標規則。')
         st.caption('歷史樣本使用既有 V10 收盤主盤重建；不可和 T−30 的實時價格混為同一驗證。')
-    st.markdown('#### 獨立候選 $0 前瞻盈虧')
-    st.caption('只有唯一候選規則與方向、賽前報價合格才可鎖定；不從全部規則或反向研究寫入。')
-    if _paper_on:
-        st.success('自動模擬鎖定已啟用（FB_PROFITABLE_PAPER_V1 = 1）；只在自動賽前 CLV 的 BET 階段寫入 $0 模擬注。')
-    else:
-        st.warning('自動模擬鎖定未啟用（未設定 FB_PROFITABLE_PAPER_V1），所以不會有新鎖定紀錄。')
-    with st.expander('如何啟用自動模擬鎖定？啟用後有甚麼作用？'):
-        st.markdown("""
-1. **建立旁表**：在正式 Supabase 執行 `migrations/20261124_profitable_paper_v1.sql`，只新增 `public.fb_profitable_paper_v1`，不會改 `football_bets`、注碼、設定或結算。
-2. **設定旗標**：Streamlit Cloud → 本 App → Settings → Secrets，加入 `FB_PROFITABLE_PAPER_V1 = "1"`，儲存後 App 會重新啟動。
-3. **核對**：重新載入本頁，此處應顯示「已啟用」；再按「檢查旁表狀態」，確認旁表存在。
-
-**啟用後的作用**：每場開賽前 30 分鐘的自動 CLV `BET` 階段，若該場該盤口只有唯一一對「候選規則 × 方向」，且來源雙邊價、時間及開賽時間都合格，才寫入一筆 **$0 模擬注**；同一場／開賽時間／盤口只留第一筆。它不會下真注、不會改主帳本、注碼、設定或結算，亦不會補造歷史紀錄；只供其後用正式賽果核對前瞻表現。把旗標改為 `"0"` 或移除即停止寫入，已存的模擬紀錄仍可讀。
-
-現在未有紀錄，通常是因為旗標未開、旁表未建立，或尚未出現合格的自然賽前訊號；三者都不等於 ROI 為 0。
-""")
-    _days = st.selectbox('前瞻模擬查詢期間', (30, 90, 365), key='profitable_days_v1')
-    _read_col, _probe_col = st.columns(2)
-    if _read_col.button('讀取已鎖定的前瞻模擬', key='profitable_read_v1'):
-        try:
-            st.session_state['_profitable_forward_v2'] = _days, _profitable_read(_days)
-        except Exception as _exc:
-            st.session_state['_profitable_forward_v2'] = _days, None
-            st.session_state['_profitable_read_error_v1'] = str(_exc)
-    if _probe_col.button('檢查旁表狀態', key='profitable_probe_v1'):
-        try:
-            st.session_state['_profitable_probe_result_v1'] = _profitable_paper_probe()
-        except Exception as _exc:
-            st.session_state['_profitable_probe_result_v1'] = (None, f'檢查失敗：{_exc}')
-    if '_profitable_probe_result_v1' in st.session_state:
-        _ok, _msg = st.session_state['_profitable_probe_result_v1']
-        (st.success if _ok else st.warning)(_msg)
-    days_loaded, loaded = st.session_state.get('_profitable_forward_v2', (None, None))
-    if days_loaded == _days:
-        if loaded is None:
-            _err = st.session_state.get('_profitable_read_error_v1') or ''
-            st.error('未能讀取 Supabase 模擬旁表；不可把查詢失敗當成 0 注。'
-                     + (f' 原因：{_err}' if _err else '')
-                     + ' 可按「檢查旁表狀態」核對旁表是否已建立。')
-            return
-        papers, settled = loaded
-        papers = [p for p in papers if scope == '總體' or p['market'] == scope]
-        if not papers:
-            st.info('所選期間未有已鎖定模擬，不代表 ROI 為 0。'
-                    + ('' if _paper_on else ' 自動模擬鎖定目前未啟用，見上方啟用說明。'))
-            return
-        def settle(p, h, a):
-            args = (0, 0, h, a) if p['market'] == '角球大小' else (h, a, 0, 0)
-            return v9_unit_return(v9_diff(p['market'], p['side'], p['line'], *args), p['odds'])
-        results = pr.settled_returns(papers, settled, settle)
-        for version in sorted({p.get('version', 1) for p in results}):
-            cohort = [p for p in results if p.get('version', 1) == version]
-            vals = [r['return'] for r in cohort if r['return'] is not None]
-            st.write(f'策略版本 {version}：已鎖定 {len(cohort)} 注；可核對 {len(vals)} 注；其餘留空。'
-                     + (f'｜等額 ROI {sum(vals)/len(vals):+.2%}' if vals else '｜ROI 無估計'))
-        cohorts = {}
-        for p in results:
-            cohorts.setdefault((p.get('version', 1), p['market'], p['stats']['rule']), []).append(p['return'])
-        grouped = []
-        for (version, market, rule), values in sorted(cohorts.items()):
-            known = [v for v in values if v is not None]
-            grouped.append({'版本': version, '盤口': market, '看盤規則': rule, '已鎖': len(values), '可核對': len(known),
-                            '模擬 ROI': sum(known)/len(known) if known else None,
-                            '模擬命中率': sum(v > 0 for v in known)/len(known) if known else None})
-        st.dataframe(pd.DataFrame(grouped), hide_index=True,
-                     column_config={k: st.column_config.NumberColumn(format='percent')
-                                    for k in ('模擬 ROI', '模擬命中率')})
-        st.dataframe(pd.DataFrame([{
-            '鎖定時間（香港）': p['observed'], '賽事 ID': p['mid'], '盤口': p['market'], '方向': p['side'],
-            '盤線': p['line'], '模擬價': p['odds'], '看盤規則': p['stats']['rule'], '單位盈虧': p['return']
-        } for p in results]), hide_index=True)
 
 
 def v10_apply_to_candidates(cands, kp_map, mode, settings, kp_engine, arena=None, league_ctx=None):

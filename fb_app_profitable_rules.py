@@ -16,6 +16,12 @@ OUT_N = 40
 EPS = 1e-10
 MARKETS = ('讓球', '入球大小', '角球大小')
 STATUS = ('模擬候選', '移出／待重入', '未入選')
+# 全部規則的四類統計分類（2026-12-16）：以每周叢集穩健 95% 區間是否排除 0
+# 配合樣本門檻判定，取代原本的三個狀態分組只在此用途上使用。
+CATEGORIES = ('確認盈利', '盈利候選', '方向待定', '確認虧損')
+CI_MIN = 400        # 低於此樣本不可下判斷
+CI_FULL = 800       # 可辨識約 5.5% 效應
+PROFIT_ROI = 0.05   # 確認盈利所需的點估計 ROI
 
 
 def rule_status(record):
@@ -204,6 +210,63 @@ def _merge_days(maps):
     return out
 
 
+def rule_ci(D, matrix, names, *, min_n=CI_MIN):
+    """Weekly cluster-robust 95% interval for each rule's ROI.
+
+    Same-date quotes are correlated, so variance is estimated on weekly sums
+    rather than per-bet. Mirrors the weekly bootstrap used by _daily_summary
+    but is analytic, which keeps all-rule scans affordable.
+    """
+    if D is None or len(D) == 0:
+        return {}
+    days = D['date'].to_numpy().astype('datetime64[D]').astype(int)
+    weeks = days - (days + 3) % 7
+    ret = D['ret'].to_numpy(float)
+    odds = D['odds'].to_numpy(float)
+    bt = D['bet_type'].to_numpy()
+    valid = np.isfinite(ret) & (odds > 1)
+    out = {}
+    for market in np.unique(bt):
+        sub = valid & (bt == market)
+        if not sub.any():
+            continue
+        wk = weeks[sub]
+        r = ret[sub]
+        uw, wi = np.unique(wk, return_inverse=True)
+        G = len(uw)
+        if G < 2:
+            continue
+        Mm = matrix[sub]
+        counts = Mm.sum(axis=0)
+        for j in np.flatnonzero(counts >= min_n):
+            mask = Mm[:, j]
+            n = int(counts[j])
+            total = np.bincount(wi[mask], weights=r[mask], minlength=G)
+            cnt = np.bincount(wi[mask], minlength=G).astype(float)
+            mean = float(total.sum() / n)
+            var = (G / (G - 1)) * float(np.sum((total - mean * cnt) ** 2)) / n ** 2
+            se = math.sqrt(max(var, 0.0))
+            out[(str(market), names[j])] = dict(n=n, roi=mean, se=se,
+                                               lo=mean - 1.96 * se, hi=mean + 1.96 * se)
+    return out
+
+
+def rule_category(record, ci=None):
+    """Four-class label: confirmed profit, profit candidate, undecided, confirmed loss."""
+    record = record or {}
+    n = record.get('n', 0)
+    roi = record.get('roi', 0.0)
+    if n < CI_MIN:
+        return CATEGORIES[2]
+    if ci and n >= CI_FULL and roi >= PROFIT_ROI - EPS and ci.get('lo', -1.0) > 0:
+        return CATEGORIES[0]
+    if ci and ci.get('hi', 1.0) < 0:
+        return CATEGORIES[3]
+    if roi > EPS:
+        return CATEGORIES[1]
+    return CATEGORIES[2]
+
+
 def chronological_research(design, folds, fit, apply, matrix, *, date_from=None, date_to=None):
     """All-rule, status-split, weak-rule and reverse comparison. Cannot create an order.
 
@@ -220,6 +283,7 @@ def chronological_research(design, folds, fit, apply, matrix, *, date_from=None,
     weak_opposite = {m:{} for m in totals}
     reverse_by_rule = {}
     opposite_by_rule = {}
+    rule_days = {}
     weak_by_rule = {}
     weak_meta = {}
     reverse_detail = []
@@ -280,6 +344,15 @@ def chronological_research(design, folds, fit, apply, matrix, *, date_from=None,
                     for s in STATUS:
                         ks = keep & (assigned_rank == STATUS.index(s))
                         record(status_totals[k][s], datum, vals[ks])
+                # Per-rule day maps: the same exclusive attribution, kept so the
+                # interface can regroup bets by any rule partition without
+                # re-running the replay.
+                for j in np.unique(assigned[keep]):
+                    sel = keep & (assigned == j)
+                    v = vals[sel]
+                    tgt = rule_days.setdefault((m, names[j]), {})
+                    tgt[datum] = tgt.get(datum, np.zeros(3)) + np.array(
+                        (len(v), v.sum(), (v > 0).sum()), dtype=float)
                 if not (name_index or weak_index):
                     continue
                 # Look up the opposite side from the same reconstructed main quote,
@@ -330,6 +403,7 @@ def chronological_research(design, folds, fit, apply, matrix, *, date_from=None,
                             record(weak_totals[k],datum,vals[[original]])
                             record(weak_opposite[k],datum,vals[[opposite]])
     reverse_sign = {}
+    reverse_sign_days = {}
     for m in totals:
         groups = {'positive': [], 'negative': []}
         for (rm,_rule),(before,after) in reverse_by_rule.items():
@@ -340,9 +414,14 @@ def chronological_research(design, folds, fit, apply, matrix, *, date_from=None,
                 groups['positive'].append(after)
             elif s['net'] < 0:
                 groups['negative'].append(after)
-        reverse_sign[m] = {k: _daily_summary(_merge_days(v)) for k, v in groups.items()}
+        merged = {k: _merge_days(v) for k, v in groups.items()}
+        reverse_sign_days[m] = merged
+        reverse_sign[m] = {k: _daily_summary(v) for k, v in merged.items()}
+    days = dict(all=totals, by_status=status_totals, reverse=reverse_totals,
+                reverse_sign=reverse_sign_days, weak=weak_totals, rule=rule_days)
     return dict(all={m:_daily_summary(day) for m,day in totals.items()},
                 by_status={m:{s:_daily_summary(d) for s,d in v.items()} for m,v in status_totals.items()},
+                days=days,
                 reverse={m:_daily_summary(day) for m,day in reverse_totals.items()},
                 reverse_sign=reverse_sign,
                 opposite={k:_daily_summary(v) for k,v in opposite_by_rule.items()},
