@@ -1,5 +1,49 @@
 # FB-app 項目交接手冊
 
+## 2026-12-16｜接手（complexitydllm@gmail.com）＋修復「計算歷史候選規則」ValueError、Telegram 通知改四大分類
+
+處理帳戶：**complexitydllm@gmail.com**。本節起項目由此帳戶接手；上一節及之前由 **tipsme98+03@gmail.com** 經手。用家提供 Streamlit 錯誤截圖，要求修復，並要求 Telegram 通知把舊有三狀態改為新修訂的四大分類。程式已推送 `main`，commit `3a323a20`（修正及通知），版本標示其後升至 `V18.7.12`，commit `c4e0be38`。本節只記錄已核實的程式與離線測試，未在正式 Streamlit 或正式 Supabase 驗收。
+
+### 用家問題與截圖
+
+- 截圖顯示在「看盤規則盈虧」按「計算歷史候選規則」後，Streamlit 出現 `ValueError`，traceback 指向 `FB-app.py` 第 6116 行：`(_report_pair, _rule_view), _loaded_win = st.session_state['_profitable_report_v3']`。
+- 按鈕上方日期區間為 2026-11-24 至 2026-12-16；錯誤在按下計算後即發生，不是資料為空或個別規則計算失敗。
+
+### 根因（已核實）
+
+- `_profitable_show` 的成功路徑原本把 `_profitable_report(...)`、`_profitable_rule_view(...)` 與日期窗口存成**三元組**：`(report, rule_view, window)`。
+- 同一段程式讀取時卻按**兩元組**解包：`((_report_pair, _rule_view), _loaded_win)`。成功計算後即出現「too many values to unpack」，整個分頁報錯；錯誤路徑存 `((None, None), None)` 反而符合讀取格式，所以只有成功時出錯。
+- 這是 2026-12-16 四大分類改動 `71e24a4` 引入的介面接駁錯誤，不涉及規則計算、資料庫或通知內容。
+
+### 修復（FB-app.py）
+
+- 成功路徑改為與讀取一致的兩層結構：`((_profitable_report(...), _profitable_rule_view(...)), (_d1, _d2))`。
+- 同時只呼叫一次 `_profitable_history_input(df)`，避免同一份輸入重複整理；計算結果及快取鍵不變。
+- 沒有改動 `_profitable_report`、`_profitable_rule_view`、四大分類判定、日期區間或任何資料寫入。
+
+### Telegram 通知改四大分類
+
+- **先澄清上一手的句子：** 「受 secret 控制的 CLV 寫單輔助函數……實際亦為停用狀態」指的是 `_profitable_write` 等 CLV 自動寫單旁表路徑，該 secret 未設定所以停用；**Telegram 通知本身一直存在，並不是停用狀態**。上一手說「Telegram 候選通知與歷史候選規則表仍在使用」是指兩者仍用舊三狀態常數，因此保留 `STATUS`，並非指通知停用。
+- **用家指示：** 要 Telegram 通知，但通知顯示的舊有三狀態改為新修訂四大分類（確認盈利／盈利候選／方向待定／確認虧損）。
+- `_follow_analysis` 現同時以 `pr.rule_ci(D, M, names)` 計算每條規則的每周叢集穩健 95% 區間，存入 `data['ci']`；分類仍用既有 `pr.rule_category`，口徑與「全部規則樣本外盈虧」一致，只用全部歷史資料判定。
+- `_follow_rule_states` 的 `pack` 新增 `cat` 欄位，按該注單對應規則的歷史統計及區間判定四大分類；舊快取沒有 `ci` 時會嘗試由 `data` 內的設計矩陣補算，避免顯示空白。
+- `_follow_rule_line` 新增可選參數 `use_category=False`；預設仍顯示「狀態」，所以「用家跟投」頁的表格及文字版行為不變。Telegram 的 `_v1878_build_message` 傳入 `use_category=True`，通知內的「看盤規則對照」改顯示「分類 …」，不再顯示舊三狀態。
+- **刻意不改：** Telegram 觸發條件（樣本、ROI、單位盈虧、命中率任意 2/4）、注單寫入、注碼、熔斷參數、`STATUS` 常數及「歷史候選規則」表全部不變。該表仍用三狀態，因用家本次只要求改通知顯示。
+
+### 驗證
+
+- `python3 -m py_compile FB-app.py fb_app_profitable_rules.py` 通過；版本常數已改為 `V18.7.12`，相關版本測試同步更新並通過。
+- 相關測試 `tests.test_v1878_notify`、`tests.test_v1872_mobile_rule_text` 共 15 項全部通過；另單獨重跑版本測試 6 項通過。測試涵蓋通知訊息內容、候選過濾、發送失敗重試、手機文字版及版本標示。
+- 全套 `python3 -m unittest discover -s tests -q`：125 項、3 失敗、18 錯誤、1 略過，與上一節記載的基線完全相同；失敗及錯誤均為本機缺少 streamlit／postgres 環境，不是本次改動引入。
+- 未在正式 Streamlit 按「計算歷史候選規則」或實際發送 Telegram 驗收；亦未改正式 Supabase 資料。
+
+### 限制與交接提示
+
+- 修正已推送 `main`，但 Streamlit 需重新部署／重新載入才會使用新版本；上線後應先確認側欄顯示 `V18.7.12`，再按一次「計算歷史候選規則」確認不再出現 ValueError。
+- Telegram 通知的分類是該規則**全部歷史**的四類統計分類，不是該張注單的賽果，也不是下注建議；通知仍按原有 2/4 條件觸發，兩者不可互相推論。
+- 通知的分類需要每周叢集區間；首次重建看盤規則分析可能比之前稍多時間，之後沿用同一快取。
+- 若日後要連「歷史候選規則」表也改四大分類，需另獲用家指示；本節沒有改該表，亦沒有刪除三狀態常數或凍結證據格式。
+
 ## 2026-12-16｜全局模型「全部規則樣本外盈虧」改用四大分類剔選（程式已上線，資料截至 2026-12-16）
 
 處理帳戶：**tipsme98+03@gmail.com**。用家要求把「全部規則樣本外盈虧」原有三個狀態（模擬候選、移出／待重入、未入選）改為前節提出的四大分類，取消下拉改為剔選；同時把看盤規則盈虧範圍改為剔選，並刪除「獨立候選 $0 前瞻盈虧」。本節記錄改動內容、判定公式、驗證結果與刻意不動的部分。commit `71e24a4`，已推送 `main`。
