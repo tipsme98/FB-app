@@ -6107,9 +6107,10 @@ def _profitable_show(df):
     if st.button('計算歷史候選規則', key='profitable_history_v1'):
         try:
             _d1, _d2 = (pd.Timestamp(_win[0]), pd.Timestamp(_win[1])) if _bounds and _win else (None, None)
+            _history_input = _profitable_history_input(df)
             st.session_state['_profitable_report_v3'] = (
-                _profitable_report(_profitable_history_input(df), _d1, _d2),
-                _profitable_rule_view(_profitable_history_input(df)), (_d1, _d2))
+                (_profitable_report(_history_input, _d1, _d2),
+                 _profitable_rule_view(_history_input)), (_d1, _d2))
         except Exception:
             st.session_state['_profitable_report_v3'] = (None, None), None
     if '_profitable_report_v3' in st.session_state:
@@ -12036,9 +12037,11 @@ def _follow_analysis(df_db):
             D = v10_apply_resid(D, coef)
             names, M = v10_rule_matrix(D)
             hist = pr.historical(D, M, names)
+            # V18.7.12：Telegram 通知要顯示四大分類，分類需要每周叢集穩健 95% 區間。
+            ci = pr.rule_ci(D, M, names)
             folds = v9_folds(D['date'], n_folds=6, init_frac=.4)
             report = pr.chronological_research(D, folds, v10_fit_resid, v10_apply_resid, v10_rule_matrix)
-            data = dict(D=D, names=names, M=M, coef=coef, hist=hist, report=report)
+            data = dict(D=D, names=names, M=M, coef=coef, hist=hist, ci=ci, report=report)
     except Exception:
         data = None
     st.session_state['_follow_analysis_v1'] = {'sig': sig, 'data': data, 'ts': _now_ts}
@@ -12127,6 +12130,14 @@ def _follow_rule_states(df_db, open_df, data):
     from fb_app_profitable_rules import frozen as frozen_rule, frozen_display
     out = {}
     hist = data.get('hist') or {}
+    ci_map = data.get('ci')
+    if ci_map is None and data.get('D') is not None:
+        try:
+            ci_map = pr.rule_ci(data['D'], data['M'], data['names'])
+            data['ci'] = ci_map
+        except Exception:
+            ci_map = {}
+    ci_map = ci_map or {}
     report = data.get('report', {}) or {}
     reverse = {(r['market'], r['rule']): r for r in report.get('reverse_rules', [])}
     opposite = report.get('opposite') or {}
@@ -12141,6 +12152,7 @@ def _follow_rule_states(df_db, open_df, data):
         stats = hist.get((mkt, name)) or rule
         rv = (opposite.get((mkt, name)) or (reverse.get((mkt, name)) or {}).get('opposite') or {})
         return dict(status=status or '未入選', rule=name,
+                    cat=pr.rule_category(stats, ci_map.get((mkt, name))),
                     n=stats.get('n'), roi=stats.get('roi'), hit=stats.get('hit'),
                     net=(stats['roi'] * stats['n']) if stats.get('roi') is not None and stats.get('n') else None,
                     rv_net=rv.get('net'), rv_roi=rv.get('roi'), rv_hit=rv.get('hit'))
@@ -12203,11 +12215,12 @@ def _follow_auto_width(label, values):
     return int(min(360, max(84, max([px(label), *cells]) + 34)))
 
 
-def _follow_rule_line(bet_type, selection, info):
+def _follow_rule_line(bet_type, selection, info, *, use_category=False):
     """V18.7.2：把一張注單的看盤規則證據排成一行文字，手機窄螢幕可直接閱讀。
 
     st.dataframe 在手機只有約 320px 寬，19 欄的看盤規則對照要橫向滑動才看到，
     實際上等於看不到。這行文字不改動任何計算，只把已算好的數值以文字呈現。
+    V18.7.12：Telegram 通知用 use_category=True，顯示四大分類而非舊三狀態。
     """
     def pct(v):
         try:
@@ -12228,8 +12241,9 @@ def _follow_rule_line(bet_type, selection, info):
             return '—'
 
     head = ' · '.join(str(x) for x in (bet_type, selection) if str(x or '').strip())
+    label = f"分類 {info.get('cat') or '—'}" if use_category else f"狀態 {info.get('status') or '—'}"
     main = [f"**{head}**" if head else '**注單**',
-            f"狀態 {info.get('status') or '—'}",
+            label,
             f"樣本 {num(info.get('n'))}",
             f"ROI {pct(info.get('roi'))}",
             f"命中 {pct(info.get('hit'))}",
@@ -12614,7 +12628,8 @@ def _v1878_build_message(tournament, match, kickoff, items, now=None, kickoff_es
         lines.append('')
         lines.append(f"▶ {head}｜{kind}")
         lines.append("符合 " + f"{len(met)}/4：" + ' '.join(f"{'✓' if ok else '✗'}{lb} {tx}" for lb, tx, ok in detail))
-        plain = _follow_rule_line(r.get('Bet_Type'), r.get('Selection'), info).replace('**', '').replace('  \n', '\n')
+        plain = _follow_rule_line(r.get('Bet_Type'), r.get('Selection'), info,
+                                  use_category=True).replace('**', '').replace('  \n', '\n')
         lines.append("看盤規則對照：")
         lines.append(plain)
         ex = []
