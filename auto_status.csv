@@ -1,2 +1,2 @@
-active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log
-1,,clv,0,0,2026-12-31,,1,0,0,0,0,S20261231210159-c29f50327f7d4bd7a95a3373637870db,0feb82564bb94b6fba2302e8909cec98,FILL,0,2026-12-31 21:01:59,1798722119,"[[""12-31 21:01:59"", ""info"", ""🎯 V16 開賽前 CLV 記錄自動啟動：1 場即將開賽 (開賽前 30 分鐘觸發) — 自動 填充 → 分析 → 投注；Initial_Odds = 下注時真實市價，收盤價翌晨結算時自動補上 → CLV 自動計算""]]"
+active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log,settlement_slot,slot_verified
+1,,date,1,0,2026-12-31,18:00-20:59,1,0,0,0,0,S20261231211545-39d6625cdc534e3a8a3458116d3ca983,3f3f3acc7ad74446ab2fd17cf365d964,FILL,0,2026-12-31 21:15:45,1798722945,"[[""12-31 21:15:45"", ""info"", ""時段結算：2026-12-31 18:00–20:59（香港）有 1 場待核對並結算，不補建注單。""]]",2026-12-31 21:00,0
