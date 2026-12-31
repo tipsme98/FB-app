@@ -1,2 +1,2 @@
-active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log,settlement_slot,slot_verified
-1,,date,1,0,2026-12-31,00:00-23:59,3,0,0,0,0,S20261231230138-46a5868ac04e4d43bd9a0bfbc3ab2e30,e03914c17d7d4662a8975c2c784ecfe2,SETTLE_READ,0,2026-12-31 23:01:56,1798729316,"[[""12-31 23:01:38"", ""info"", ""🔧 V18.7.6 自動補跑結算：2026-12-31 有 3 場已完場但仍待結算，不補建注單。""], [""12-31 23:01:56"", ""info"", ""▶️ 2026-12-31 伊拉克U20 vs 伊朗U20：已記錄待結算，直接結算""]]",catchup 2026-12-31 23:01,0
+active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log
+1,,clv,0,0,2027-01-01,,1,0,0,0,0,S20270101005038-6622124532654deea1bbc6b41e0b0fc4,be21039d8b8845208282b14f66ddeea7,FILL,0,2027-01-01 00:50:38,1798735838,"[[""01-01 00:50:38"", ""info"", ""🎯 V16 開賽前 CLV 記錄自動啟動：1 場即將開賽 (開賽前 30 分鐘觸發) — 自動 填充 → 分析 → 投注；Initial_Odds = 下注時真實市價，收盤價翌晨結算時自動補上 → CLV 自動計算""]]"
