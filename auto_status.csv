@@ -1,2 +1,2 @@
 active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log
-1,,clv,0,0,2027-01-03,,1,0,0,0,0,S20270103000421-0d0911216f1649738c4aaaa75c9c0102,fa63d5fc0029463a8cf9d1f56818ba9e,FILL,0,2027-01-03 00:04:21,1798905861,"[[""01-03 00:04:21"", ""info"", ""🎯 V16 開賽前 CLV 記錄自動啟動：1 場即將開賽 (開賽前 30 分鐘觸發) — 自動 填充 → 分析 → 投注；Initial_Odds = 下注時真實市價，收盤價翌晨結算時自動補上 → CLV 自動計算""]]"
+1,,clv,0,0,2027-01-03,,1,0,0,0,0,S20270103001010-51e07a7ae4cb4318b8f82b3dc813ceb2,4f8f7012c5e647b7a02d8af2b5e2bcd7,FILL,0,2027-01-03 00:10:10,1798906210,"[[""01-03 00:10:10"", ""info"", ""🎯 V16 開賽前 CLV 記錄自動啟動：1 場即將開賽 (開賽前 30 分鐘觸發) — 自動 填充 → 分析 → 投注；Initial_Odds = 下注時真實市價，收盤價翌晨結算時自動補上 → CLV 自動計算""]]"
