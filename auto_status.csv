@@ -1,2 +1,2 @@
-active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log,settlement_slot,slot_verified
-1,,date,1,0,2027-01-01,00:00-23:59,4,0,0,0,0,S20270102010645-dc1ca4df8a1a483e8fd53d057c38a72d,54f69ca8a7894f8aae2cb4c9dd40a277,SETTLE_READ,0,2027-01-02 01:07:04,1798823224,"[[""01-02 01:06:45"", ""info"", ""🔧 V18.7.6 自動補跑結算：2027-01-01 有 4 場已完場但仍待結算，不補建注單。""], [""01-02 01:07:04"", ""info"", ""▶️ 2027-01-01 鹿島鹿角 vs 大阪飛腳：已記錄待結算，直接結算""]]",catchup 2027-01-02 01:06,0
+active,rounds,mode,daily,daily_verified,rdate,win,total,idx,done,bets,failed,sid,owner,step,finished,updated,updated_ts,log
+1,,date,1,0,2027-01-01,00:00-23:59,30,0,0,0,0,S20270102114050-615c346314ac448f864e80b0f2343270,31dec8714a2e4624b31eed24fbc562b3,FILL,0,2027-01-02 11:40:50,1798861250,"[[""01-02 11:40:50"", ""info"", ""⏰ 每日排程自動啟動：2027-01-01 00:00-23:59 共 30 場未記錄的已完場比賽 (填充 → 分析 → 投注 → 結算 全自動)""]]"
